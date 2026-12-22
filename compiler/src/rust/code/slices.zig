@@ -71,7 +71,7 @@ pub fn compare(c: *C, op: g.BinaryOp, x: g.Operand, y: g.Operand) !V {
         end.* = .{ .hi = try floats.bits(c.b, p.lo, .u64), .lo = if (wide) try floats.bits(c.b, p.hi, .u64) else undefined };
     }
     if (wide) return @import("wide.zig").compare(c.b, op, ends[0], ends[1], false);
-    return lower.binary(c.b, .{ .bits = 64 }, op, ends[0].hi, ends[1].hi);
+    return lower.binary(c.b, .{ .bits = c.ts.word() * 8 }, op, ends[0].hi, ends[1].hi);
 }
 
 /// The type of the word beside the address, as `ptr_metadata` gives it and a raw pointer takes it. The
@@ -162,11 +162,11 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         if (self.ts.tag(to) == .dynamic) {
             const vtable = if (self.ts.tag(from) == .dynamic) held: {
                 const by = try shift(self.ts, self.table, self.vtables.registry, from, to);
-                break :held try self.vtables.raise(self, try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8)), by);
+                break :held try self.vtables.raise(self, try self.mem.readPointer(try self.mem.beside(src.address), src.by(8)), by);
             } else try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
             try self.mem.writePointer(dst.address, dst.by(8), ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
+            return self.mem.writePointer(try self.mem.beside(dst.address), dst.by(8), vtable);
         }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
@@ -176,28 +176,28 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
         const by = try shift(self.ts, self.table, self.vtables.registry, try self.pointee(src.t), try self.pointee(dst.t));
         if (try meta(self.ts, self.table, dst.t) == .vtable) {
-            const vtable = try self.vtables.raise(self, try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8)), by);
+            const vtable = try self.vtables.raise(self, try self.mem.readPointer(try self.mem.beside(src.address), src.by(8)), by);
             try self.consume(c.value, src);
             try self.mem.writePointer(dst.address, dst.by(8), ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
+            return self.mem.writePointer(try self.mem.beside(dst.address), dst.by(8), vtable);
         }
-        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8)));
+        len = try self.mem.readWord(try self.mem.beside(src.address), src.by(8));
     }
     try self.consume(c.value, src);
     try self.mem.writePointer(dst.address, dst.by(8), ptr);
-    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), n);
+    if (len) |n| try self.mem.writeWord(try self.mem.beside(dst.address), dst.by(8), n);
 }
 pub fn evalMetadata(self: *eval.Frame, dst: eval.Slot, op: g.Operand) !void {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
     if (dst.t != try wordType(self.ts, self.table, src.t)) return error.InvalidPointerMetadata;
-    const word = try self.mem.offset(src.address, 8);
+    const word = try self.mem.beside(src.address);
     if (dst.t != ty.Ty.usize) {
         const vtable = try self.mem.readPointer(word, src.by(8));
         try self.consume(op, src);
         return self.mem.writePointer(dst.address, dst.by(8), vtable);
     }
-    const len = try self.mem.read(word, 8, src.by(8));
+    const len = try self.mem.readWord(word, src.by(8));
     try self.consume(op, src);
     try self.write(dst, len);
 }
@@ -215,12 +215,12 @@ pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggr
         const vtable = try self.mem.readPointer(beside.address, beside.by(8));
         try self.consume(args[1], beside);
         try self.mem.writePointer(dst.address, dst.by(8), data);
-        return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
+        return self.mem.writePointer(try self.mem.beside(dst.address), dst.by(8), vtable);
     }
     const len = try self.operand(args[1]);
     if (len.t != word) return error.InvalidRawPointer;
     try self.mem.writePointer(dst.address, dst.by(8), data);
-    try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), len.bits);
+    try self.mem.writeWord(try self.mem.beside(dst.address), dst.by(8), @intCast(len.bits));
 }
 test "rust.code array unsizing, slice metadata and indexed subslices" {
     const native = @import("native_test.zig");

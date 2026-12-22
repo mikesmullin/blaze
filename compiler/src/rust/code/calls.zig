@@ -37,6 +37,8 @@ pub const Entry = struct {
     c_abi: bool,
     registers: abi.Registers,
     indirect: ?V,
+    /// Where two words go that no registers return.
+    indirect_pair: ?V,
     location: V,
     pub fn finish(e: Entry, c: *Context) !void {
         // `fn f<T>(t: T) -> T { t }` returns in the instance for `!` too, where nothing gets that far.
@@ -51,10 +53,14 @@ pub const Entry = struct {
             for (0..e.registers.len) |i| try c.b.store64(slot, try aggregate.load(c.b, e.registers, @intCast(i), size, base), @intCast(8 * i));
             return c.b.ret(slot);
         }
+        if (e.indirect_pair) |ptr| {
+            try values.store(c, result, ptr, 0, .{ .pair = .{ .lo = try c.read(0), .hi = try c.read(1) } });
+            return c.b.ret(if (c.b.ret_type == .void) null else ptr);
+        }
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
-            if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
-            if (rec.number() != null) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = ssa.NONE }));
+            if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try floats.bits(c.b, try c.read(0), c.b.ret_type));
+            if (rec.number() != null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = ssa.NONE }), c.b.ret_type));
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
@@ -82,7 +88,7 @@ pub const Entry = struct {
     }
     fn word(e: Entry, c: *Context, t: ty.Ty, whole: V) !void {
         var v = whole;
-        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type);
+        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type) else if (e.c_abi) v = try floats.bits(c.b, v, c.b.ret_type);
         try c.b.ret(v);
     }
 };
@@ -97,8 +103,8 @@ fn receive(c: *Context, dest: places.Slot, v: V) !void {
 }
 
 fn receivePair(c: *Context, dest: places.Slot, base: V, offset: u32) !void {
-    try c.write(dest.id, try c.b.load64(base, offset));
-    try c.write(dest.id + 1, try c.b.load64(base, offset + 8));
+    const at = if (offset == 0) base else try c.b.add(base, try c.b.constU64(offset));
+    try values.put(c, dest, try values.load(c, dest.t, at));
 }
 
 fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const V, area: V) !void {
@@ -122,7 +128,7 @@ fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const 
         },
         .pointer => |slot| {
             const src = if (slot) |s| try s.load(c.b, area) else args[0];
-            if (!memory) return receivePair(c, dest, src, 0);
+            if (!memory) return receivePair(c, dest, try floats.bits(c.b, src, .u64), 0);
             try arrays.copyBytes(c, c.homes.?[dest.id].base, src, (try records_api.lookup(c.records, dest.t)).info.size);
         },
     }
@@ -220,7 +226,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
             try c.write(@intCast(dest.id + j), v);
         }
     }
-    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .registers = plan.registers, .result = if (plan.result == 2) args[0] else null };
+    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .indirect_pair = if (plan.indirect_pair) args[0] else null, .c_abi = plan.c != null, .registers = plan.registers, .result = if (plan.result == 2) args[0] else null };
 }
 
 const Out = struct {
@@ -281,15 +287,14 @@ const Out = struct {
             },
             .pointer => |slot| {
                 const temp = try b.stackAlloc(16, 16);
-                try b.store64(temp, pair.lo, 0);
-                try b.store64(temp, pair.hi, 8);
+                try values.store(c, item, temp, 0, value);
                 try o.address(b, slot, temp);
             },
         }
     }
     fn address(o: *Out, b: *Builder, slot: anytype, ptr: V) !void {
         if (slot) |s| return s.store(b, o.area, ptr);
-        o.args[o.index] = try b.reinterpret(ptr, .u64);
+        o.args[o.index] = try b.reinterpret(ptr, o.plan.params[o.index]);
     }
 
     fn push(o: *Out, b: *Builder, v: V) !void {
@@ -432,6 +437,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
         const base = try dest.address(c);
         for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
+    } else if (plan.indirect_pair) {
+        try values.put(c, dest, try values.load(c, dest.t, pair_slot));
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
@@ -440,7 +447,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try values.put(c, dest, .{ .word = v });
     } else if (plan.result == 1 and !plan.indirect) {
-        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
+        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else try floats.bits(b, v, .u64);
         try dest.put(c, bits);
     }
     if (dest.t == ty.Ty.never) try b.trap() else try b.jump(target.?);

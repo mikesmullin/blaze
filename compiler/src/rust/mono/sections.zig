@@ -18,6 +18,8 @@ const Os = enum {
     macos,
     linux,
     windows,
+    /// WebAssembly without a system.
+    unknown,
 
     /// The system that the crate's cfg names. A crate without one is a test's, and runs here.
     fn of(crate: anytype) error{GapLinkSection}!Os {
@@ -66,7 +68,7 @@ fn parse(os: Os, text: S) error{GapLinkSection}!Spec {
             const usual: Kind = if (std.mem.eql(u8, name, "__mod_term_func")) .mod_term_funcs else .regular;
             return .{ .data = .{ .segment = segment, .name = name, .kind = if (kind.len == 0) usual else std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection } };
         },
-        .linux => {
+        .linux, .unknown => {
             const init = ".init_array";
             if (std.mem.startsWith(u8, text, init)) {
                 if (text.len == init.len) return .{ .start = .{ .number = unordered } };
@@ -105,7 +107,7 @@ pub fn check(crate: anytype, text: S) !void {
 pub fn plainCode(crate: anytype, text: S) !bool {
     return switch (try Os.of(crate)) {
         .macos => std.mem.startsWith(u8, text, "__TEXT,__text"),
-        .linux, .windows => std.mem.startsWith(u8, text, ".text"),
+        .linux, .windows, .unknown => std.mem.startsWith(u8, text, ".text"),
     };
 }
 
@@ -126,7 +128,7 @@ const Bound = struct {
             .linux => for ([_]S{ "__start_", "__stop_" }, 0..) |prefix, end| {
                 if (std.mem.startsWith(u8, symbol, prefix)) return .{ .name = symbol[prefix.len..], .end = end == 1 };
             },
-            .windows => {},
+            .windows, .unknown => {},
         }
         return null;
     }
@@ -326,7 +328,7 @@ pub const Sections = struct {
     fn functions(_: *const Sections, queue: anytype, d: Def) ![]const constants.Image.Link {
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return &.{});
         // Each word is one.
-        if (image.pointers.len * 8 != image.bytes.len) return error.GapLinkSection;
+        if (image.pointers.len * queue.ts.word() != image.bytes.len) return error.GapLinkSection;
         for (image.pointers) |p| {
             const key = queue.pool.image(p.target).function orelse return error.GapLinkSection;
             const instance = queue.ids.get(key) orelse return error.GapInstance;
@@ -348,8 +350,11 @@ pub const Sections = struct {
         for (self.starts) |s| for (try self.functions(queue, s.def)) |p| {
             const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
             const count = queue.ts.items(queue.ts.get(instance.signature).sig.tys).len - 1;
-            // Windows passes none.
-            if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
+            // Windows passes none, and neither does a host of WebAssembly.
+            if (count != 0) switch (try Os.of(queue.q.db.crates[s.def.crate])) {
+                .windows, .unknown => return error.GapLinkSection,
+                .macos, .linux => {},
+            };
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
     }

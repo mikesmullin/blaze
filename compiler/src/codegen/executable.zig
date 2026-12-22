@@ -5,6 +5,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const aarch64 = @import("aarch64.zig");
 const x86_64 = @import("x86_64.zig");
 const elf64 = @import("elf64.zig");
+const wasm = @import("wasm.zig");
 pub const Libraries = elf64.Libraries;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -16,6 +17,8 @@ pub const Target = enum {
     x86_64_linux,
     /// Its programs hold the C library, so they run on every Linux.
     x86_64_linux_musl,
+    /// A module that a host such as a browser instantiates.
+    wasm32,
 
     /// The machine that runs this compiler.
     pub const host: ?Target = switch (builtin.os.tag) {
@@ -34,6 +37,7 @@ pub const Target = enum {
             .aarch64_linux => "aarch64-unknown-linux-gnu",
             .x86_64_linux => "x86_64-unknown-linux-gnu",
             .x86_64_linux_musl => "x86_64-unknown-linux-musl",
+            .wasm32 => "wasm32-unknown-unknown",
         };
     }
     pub fn parse(text: S) ?Target {
@@ -45,12 +49,17 @@ pub const Target = enum {
             .aarch64_macos => .apple_arm64,
             .aarch64_linux => .aapcs64,
             .x86_64_linux, .x86_64_linux_musl => .sysv,
+            .wasm32 => .wasm32,
         };
+    }
+    /// The bytes of an address.
+    pub fn word(t: Target) u8 {
+        return if (t == .wasm32) 4 else 8;
     }
     /// The static libraries that every program for it holds, in the order of the search.
     pub fn libraries(t: Target) []const S {
         return switch (t) {
-            .aarch64_macos, .aarch64_linux, .x86_64_linux => &.{},
+            .aarch64_macos, .aarch64_linux, .x86_64_linux, .wasm32 => &.{},
             .x86_64_linux_musl => &.{ "libunwind.a", "libc.a" },
         };
     }
@@ -65,6 +74,7 @@ pub const Image = union(Target) {
     aarch64_linux: aarch64.CompiledModule,
     x86_64_linux: x86_64.CompiledModule,
     x86_64_linux_musl: x86_64.CompiledModule,
+    wasm32: wasm.CompiledModule,
 
     pub fn deinit(image: *Image, a: A) void {
         switch (image.*) {
@@ -80,6 +90,7 @@ pub const Image = union(Target) {
             .aarch64_linux => |*c| try elf64.emitExecutable(a, .{ .aarch64 = c }, entry, null),
             .x86_64_linux => |*c| try elf64.emitExecutable(a, .{ .x86_64 = c }, entry, null),
             .x86_64_linux_musl => |*c| try elf64.emitExecutable(a, .{ .x86_64 = c }, entry, libraries orelse return error.MissingStaticLibraries),
+            .wasm32 => |*c| try c.emit(a, if (entry == ssa.NONE) null else entry),
         };
         defer a.free(bytes);
         try publish(a, io, path, bytes);

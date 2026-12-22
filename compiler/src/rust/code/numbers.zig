@@ -79,7 +79,7 @@ pub const Numbers = struct {
         const of = try a.alloc(u32, body.locals.len);
         errdefer a.free(of);
         // The caller writes the arguments and reads the result.
-        for (of, body.locals, 0..) |*r, local, i| r.* = if (i > body.args and (number(local.ty) != null or pair(ts, local.ty) != null)) 0 else none;
+        for (of, body.locals, 0..) |*r, local, i| r.* = if (i > body.args and (number(ts, local.ty) != null or pair(ts, local.ty) != null)) 0 else none;
         var d: Decoder = .{ .ts = ts, .pool = pool, .body = body, .of = of };
         for (body.statements, steps) |stmt, *step| step.* = d.statement(stmt);
         for (body.blocks) |block| d.terminator(block.terminator);
@@ -140,13 +140,13 @@ pub const Numbers = struct {
     }
 };
 
-fn number(t: ty.Ty) ?Int {
-    return if (ty.primOf(t)) |p| Int.integer(p) else null;
+fn number(ts: ty.Types, t: ty.Ty) ?Int {
+    return if (ty.primOf(t)) |p| Int.integer(ts, p) else null;
 }
 fn pair(ts: ty.Types, t: ty.Ty) ?ty.Ty {
     if (ts.tag(t) != .tuple) return null;
     const fields = ts.items(ts.get(t).tuple.elems);
-    if (fields.len != 2 or fields[1].term() != ty.Ty.bool or number(fields[0].term()) == null) return null;
+    if (fields.len != 2 or fields[1].term() != ty.Ty.bool or number(ts, fields[0].term()) == null) return null;
     return fields[0].term();
 }
 
@@ -180,7 +180,7 @@ const Decoder = struct {
         const i = @backingInt(p.local);
         if (i >= d.of.len or d.of[i] == Numbers.none) return;
         const t = d.body.locals[i].ty;
-        if (p.path.len == 0 and number(t) != null) return;
+        if (p.path.len == 0 and number(d.ts, t) != null) return;
         if (p.path.len == 1 and p.path.start < d.body.projections.len) switch (d.body.projections[p.path.start]) {
             .field => |f| if (pair(d.ts, t)) |first| {
                 if (f.index == 0 and f.ty == first) return;
@@ -202,7 +202,7 @@ const Decoder = struct {
     fn arg(d: *Decoder, op: graph.Operand) Arg {
         // A constant without a value yet fails where it is used.
         if (op == .constant) if (constants.bits(d.ts, d.pool, op.constant)) |bits| {
-            const int = number(op.constant.ty).?;
+            const int = number(d.ts, op.constant.ty).?;
             const word = int.word(bits);
             if (valid(op.constant.ty, word)) return .{ .number = word };
         } else |_| {};
@@ -214,16 +214,16 @@ const Decoder = struct {
         var out: Compute = .{ .to = .{ .place = to }, .t = t, .does = .use, .a = undefined };
         switch (value) {
             .use => |op| {
-                if (number(t) == null or d.typeOf(op) != t) return null;
+                if (number(d.ts, t) == null or d.typeOf(op) != t) return null;
                 out.a = d.arg(op);
             },
             .cast => |c| {
-                if (c.kind != .int_to_int or number(t) == null or c.ty != t) return null;
-                out.does = .{ .cast = number(d.typeOf(c.value) orelse return null) orelse return null };
+                if (c.kind != .int_to_int or number(d.ts, t) == null or c.ty != t) return null;
+                out.does = .{ .cast = number(d.ts, d.typeOf(c.value) orelse return null) orelse return null };
                 out.a = d.arg(c.value);
             },
             .unary => |u| {
-                if (number(t) == null or d.typeOf(u.value) != t) return null;
+                if (number(d.ts, t) == null or d.typeOf(u.value) != t) return null;
                 out.does = switch (u.op) {
                     .not => .not,
                     .neg => .neg,
@@ -234,12 +234,12 @@ const Decoder = struct {
             inline .binary, .unchecked, .checked => |b, kind| {
                 if (b.op == .offset or b.op == .cmp) return null;
                 const left = d.typeOf(b.lhs) orelse return null;
-                const int = number(left) orelse return null;
-                if (number(d.typeOf(b.rhs) orelse return null) == null) return null;
+                const int = number(d.ts, left) orelse return null;
+                if (number(d.ts, d.typeOf(b.rhs) orelse return null) == null) return null;
                 if (kind == .checked) {
                     if (to.path.len != 0 or pair(d.ts, t) != left) return null;
                     out.t = left;
-                } else if (number(t) == null) return null;
+                } else if (number(d.ts, t) == null) return null;
                 out.does = .{ .binary = .{ .op = b.op, .int = int, .kind = switch (kind) {
                     .binary => .wraps,
                     .unchecked => .unchecked,
@@ -372,7 +372,7 @@ pub fn run(frame: anytype, c: *const Compute) !void {
     if (slot) |s| return frame.write(s, bits);
     const r = &frame.registers[c.to.register];
     if (!r.live) return error.DeadLocal;
-    const word = number(c.t).?.word(bits);
+    const word = number(frame.ts, c.t).?.word(bits);
     if (!valid(c.t, word)) return if (c.t == ty.Ty.bool) error.InvalidBool else error.InvalidChar;
     r.bits = word;
     r.absent = null;

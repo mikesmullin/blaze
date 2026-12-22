@@ -83,6 +83,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
         // The link decides what these mean for the library that it finds.
         var plain = true;
         var host = false;
+        var module: ?S = null;
         while (i + 1 < end) : (i += 4) {
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
             const value = try builtin.decode(a, v, i + 2);
@@ -95,9 +96,14 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
                 plain = false;
             } else if (std.mem.eql(u8, key, "wasm_import_module")) {
                 host = true;
+                module = value;
             } else return error.GapLinkedLibrary;
             if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
         }
+        if (target) |t| if (t == .wasm32) {
+            if (module) |m| result = m;
+            continue;
+        };
         // Its module is the host's, and it means nothing to a machine.
         if (host and name == null) continue;
         const word = name orelse return error.GapLinkedLibrary;
@@ -122,6 +128,8 @@ fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S
         },
         .aapcs64, .sysv => return if (!framework and own.has(name)) null else name,
         .win64 => return name,
+        // The module that a declaration names is the whole answer.
+        .wasm32 => return null,
     }
 }
 

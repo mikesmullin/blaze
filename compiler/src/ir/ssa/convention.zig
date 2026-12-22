@@ -3,7 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
+pub const Target = enum { apple_arm64, aapcs64, sysv, win64, wasm32 };
 
 /// The convention of C code on the machine that runs this compiler. An x86-64 Mac runs our tests alone:
 /// its routines between f16 and f32 or f64 take the f16 as a u16, unlike `sysv`, and no program is made for it.
@@ -32,7 +32,7 @@ pub const Choice = enum(u8) {
         return switch (wanted) {
             .sysv => if (system == .win64) .sysv else null,
             .win64 => if (system == .sysv) .win64 else null,
-            .apple_arm64, .aapcs64 => null,
+            .apple_arm64, .aapcs64, .wasm32 => null,
         };
     }
 };
@@ -64,7 +64,8 @@ pub const Convention = struct {
     half: enum { instruction, routine },
     /// Registers of a record of at most 16 bytes: vector ones if all members are one float type,
     /// a class for each 8 bytes, or one integer register for 1, 2, 4 and 8 bytes and memory otherwise.
-    records: enum { homogeneous, eightbytes, integer },
+    /// `scalar` passes a record around one scalar as that scalar, and any other one in memory.
+    records: enum { homogeneous, eightbytes, integer, scalar },
     /// Where a record goes that no registers hold.
     large: enum { pointer, stack },
     /// Who carries the address of a result in memory. `argument` is the first one, and comes back in `result_gp`.
@@ -84,6 +85,12 @@ pub const Convention = struct {
     }
 };
 
+const parameters: []const u5 = blk: {
+    var all: [28]u5 = undefined;
+    for (&all, 0..) |*at, i| at.* = i;
+    const final = all;
+    break :blk &final;
+};
 const first8: []const u5 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
 
 const table = std.EnumArray(Target, Convention).init(.{
@@ -166,6 +173,27 @@ const table = std.EnumArray(Target, Convention).init(.{
         .indirect = .argument,
         .variadic = .mirrored,
         .clobbers = .{ .gp = 0xf07, .fp = 0x3f },
+    },
+    // It has no registers: these number the parameters of a function type.
+    .wasm32 = .{
+        .gp = parameters,
+        .fp = parameters,
+        .positional = true,
+        .result_gp = &.{0},
+        .result_fp = &.{0},
+        .shadow = 0,
+        .slot = 8,
+        .stack_alignment = 16,
+        .closes = false,
+        .wide = .pair,
+        .wide_result = .gp,
+        .quad = .pointer,
+        .half = .routine,
+        .records = .scalar,
+        .large = .pointer,
+        .indirect = .argument,
+        .variadic = .stack,
+        .clobbers = .{ .gp = std.math.maxInt(u32), .fp = std.math.maxInt(u32) },
     },
 });
 

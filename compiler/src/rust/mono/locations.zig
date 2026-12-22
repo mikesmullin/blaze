@@ -93,17 +93,20 @@ pub const Locations = struct {
         if (self.made.get(key)) |d| return d;
         const offsets = self.offsets orelse try layout(queue);
         self.offsets = offsets;
-        var bytes: [size]u8 = @splat(0);
-        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], queue.pool.image(name).bytes.len - 1, .little);
+        const word = queue.ts.word();
+        var bytes: [most]u8 = @splat(0);
+        const len: u32 = @intCast(queue.pool.image(name).bytes.len - 1);
+        std.mem.writeInt(u32, bytes[offsets[0] + word ..][0..4], len, .little);
         std.mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
         std.mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
-        const d = try queue.pool.holding(&bytes, 8, &.{.{ .offset = offsets[0], .target = name }});
+        const d = try queue.pool.holding(bytes[0 .. 2 * word + 8], word, &.{.{ .offset = offsets[0], .target = name }});
         try queue.pool.place(d, false);
         try self.made.put(queue.a, key, d);
         return d;
     }
 
-    const size = 24;
+    /// Two words and two numbers.
+    const most = 24;
 
     /// Where the library's record keeps its file name, line and column.
     fn layout(queue: anytype) ![3]u32 {
@@ -112,15 +115,17 @@ pub const Locations = struct {
         const t = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
         const info = try queue.layout.get(try queue.represent(t, .no_args));
         const names = [_]S{ "filename", "line", "col" };
-        const widths = [_]u32{ 16, 4, 4 };
+        const word: u32 = ts.word();
+        const size = 2 * word + 8;
+        const widths = [_]u32{ 2 * word, 4, 4 };
         const fields = (try queue.q.adt(def)).variants[0].fields;
-        if (info.size != size or info.alignment != 8 or fields.len != info.offsets.len) return error.GapLocationLayout;
+        if (info.size != size or info.alignment != word or fields.len != info.offsets.len) return error.GapLocationLayout;
         var result: [3]u32 = undefined;
         for (names, widths, &result) |name, width, *offset| {
             offset.* = for (fields, info.offsets) |f, o| {
                 if (std.mem.eql(u8, queue.q.text(queue.q.name(f)), name)) break std.math.cast(u32, o) orelse return error.GapLocationLayout;
             } else return error.GapLocationLayout;
-            if (offset.* % @min(width, 8) != 0 or offset.* + width > size) return error.GapLocationLayout;
+            if (offset.* % @min(width, word) != 0 or offset.* + width > size) return error.GapLocationLayout;
         }
         return result;
     }

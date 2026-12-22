@@ -218,10 +218,13 @@ pub const Global = struct {
     own: Layer,
     /// The layer of each crate. Numbers that no crate has are in the own one.
     crates: [Numbers.bit_length]Layer,
+    /// How many bytes an address of the target has: 8 or 4.
+    word: u8,
 
     pub fn init(self: *Global, a: A) A.Error!void {
         try self.words.init(a);
         self.own = 0;
+        self.word = 8;
         self.layers[0] = &self.words;
         self.crates = @splat(0);
     }
@@ -230,6 +233,7 @@ pub const Global = struct {
     pub fn initAbove(self: *Global, a: A, base: *const Global, crates: usize) A.Error!void {
         try self.words.init(a);
         self.crates = base.crates;
+        self.word = base.word;
         self.own = base.own + 1;
         @memset(self.crates[crates..], self.own);
         self.mount(base);
@@ -291,6 +295,11 @@ pub const Types = struct {
 
     pub fn allocator(self: Types) A {
         return self.global.allocator();
+    }
+
+    /// How many bytes an address of the target has.
+    pub fn word(self: Types) u8 {
+        return self.global.word;
     }
 
     inline fn words(self: Types, t: Term) []const u32 {

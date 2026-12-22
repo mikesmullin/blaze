@@ -36,7 +36,7 @@ enum { OWN = 16, STATUS = 3 };
 
 // As in worker.c.
 struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
-static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 900000000000ull, 256ull << 20};
+static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 900000000000ull, 1ull << 30};
 static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
 
 struct options {

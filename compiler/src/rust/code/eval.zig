@@ -242,7 +242,7 @@ pub const Frame = struct {
     }
 
     pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
-        if (Int.primitive(whole)) |int| return .{ .size = int.bytes, .alignment = int.bytes };
+        if (Int.primitive(self.ts, whole)) |int| return .{ .size = int.bytes, .alignment = int.bytes };
         if (self.known.shapes.get(whole)) |known| return known;
         const s = try self.measure(whole);
         try self.known.shapes.put(self.a, whole, s);
@@ -257,13 +257,14 @@ pub const Frame = struct {
             if (rec.info.metadata != .none) return error.GapMetadata;
             return .{ .size = rec.info.size, .alignment = rec.info.alignment };
         }
-        if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
-        if (slices.fat(self.ts, self.table, t)) return .{ .size = 16, .alignment = 8 };
+        const word = self.ts.word();
+        if (self.ts.tag(t) == .fn_ptr) return .{ .size = word, .alignment = word };
+        if (slices.fat(self.ts, self.table, t)) return .{ .size = 2 * @as(u64, word), .alignment = word };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
-            return .{ .size = 8, .alignment = 8 };
+            return .{ .size = word, .alignment = word };
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
@@ -329,8 +330,8 @@ pub const Frame = struct {
             .deref => {
                 slot.len = null;
                 if (try slices.meta(self.ts, self.table, slot.t) == .vtable) {
-                    slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), slot.by(8));
-                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, slot.by(8)));
+                    slot.vtable = try self.mem.readPointer(try self.mem.beside(slot.address), slot.by(8));
+                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = try self.mem.readWord(try self.mem.beside(slot.address), slot.by(8));
                 slot.t = try self.pointee(slot.t);
                 slot.address = try self.mem.readPointer(slot.address, slot.by(8));
                 slot.most = Slot.free;
@@ -534,7 +535,7 @@ pub const Frame = struct {
                     if ((try self.shape(dst.t)).size != n) return error.InvalidTransmuteSize;
                     return self.mem.write(dst.address, n, 1, v.bits);
                 }
-                if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, dst.by(8), .{ .offset = @truncate((try Int.of(self.ts, v.t)).extend(v.bits)) });
+                if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, dst.by(8), .{ .offset = self.mem.cut(@truncate((try Int.of(self.ts, v.t)).extend(v.bits))) });
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
                         _ = try Int.of(self.ts, dst.t);
@@ -571,8 +572,8 @@ pub const Frame = struct {
                 // A thin field inside a wide place takes no metadata with it.
                 switch (try slices.meta(self.ts, self.table, dst.t)) {
                     .none, .foreign => {},
-                    .length => try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), src.len orelse return error.InvalidSlice),
-                    .vtable => try self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), src.vtable orelse return error.InvalidVtable),
+                    .length => try self.mem.writeWord(try self.mem.beside(dst.address), dst.by(8), src.len orelse return error.InvalidSlice),
+                    .vtable => try self.mem.writePointer(try self.mem.beside(dst.address), dst.by(8), src.vtable orelse return error.InvalidVtable),
                 }
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
@@ -866,7 +867,7 @@ pub fn image(a: A, ts: ty.Types, body: *const graph.Body, bodies: *const Bodies,
 /// The value that a type spells out: numbers at the leaves, and an enum starts with its variant.
 /// A reference has one part, what it points to.
 pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const records.Table, value: constants.Value) !ty.Term {
-    var mem: memory.Memory = .{};
+    var mem: memory.Memory = .{ .word = ts.word() };
     defer mem.deinit(a);
     var vtables: virtual.Loaded = .{ .registry = null };
     var functions: dispatch.Functions = .{};
@@ -896,7 +897,7 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
                 .none, .foreign => {},
                 .length, .vtable => return error.GapStructuralReference,
             }
-            return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
+            return number(ts, s.t, frame.mem.readWord(s.address, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
         },
         .array, .slice => {
             const arr = try frame.sequence(s);
@@ -921,7 +922,7 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
             if (r.mutability == .mut or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
-            const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
+            const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) try frame.mem.readWord(try frame.mem.beside(s.address), s.by(8)) else null;
             try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,
@@ -940,7 +941,7 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     var remaining = fuel;
     var known: Known = .{};
     defer known.deinit(a);
-    var mem: memory.Memory = .{};
+    var mem: memory.Memory = .{ .word = ts.word() };
     defer mem.deinit(a);
     if (body.phase != .lowered) return error.NotLowered;
     if (body.spread) return error.GapSpreadArguments;

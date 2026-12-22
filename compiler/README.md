@@ -46,7 +46,8 @@ with tests needs its line in `src/all_tests.zig` (the test there prints the miss
 6. **Flow.** `rust/flow` builds the control-flow graph and checks moves and borrows.
 7. **Code.** `rust/mono` finds the reachable instances and `rust/code` lowers them to SSA.
 8. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
-9. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`.
+9. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`,
+   or `codegen/wasm`, which writes a whole module.
    `codegen/jit` loads code into memory. `tier0/demand` compiles functions on first call; only tests
    use it.
 
@@ -61,7 +62,9 @@ Apple silicon, Linux with glibc on arm64 and x86-64, and static programs with mu
 from the `self-contained` directory of Rust's own `rust-std` for that target, of the library's release, in
 `~/.blaze/library/<digest>/self-contained/x86_64-unknown-linux-musl/`. `codegen/static_library.zig` links them,
 after the archives that build scripts made (`project/archives.zig`), such as SQLite's. A program for glibc cannot hold such an
-archive yet. When
+archive yet. `wasm32-unknown-unknown` gives `DIR/target/blaze/CRATE.wasm` for a `cdylib`, with what its crates
+export, and `NAME.wasm` for a program. `codegen/wasm` writes it and nothing optimizes it yet. `wasm-bindgen` takes the
+result. A panic ends the module, and assembly, threads and 128-bit SIMD instructions have no code there. When
 `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run`
 builds one program and runs it confined (`project/confined.zig`): it can read and write its package (a
 single file has none, so only itself), starts nothing else, and has no network. That needs macOS, or

@@ -60,10 +60,10 @@ pub const Checks = struct {
 pub const Foreign = struct {
     names: [table.len]Symbol,
     const Symbol = @import("../ids.zig").Symbol;
-    const Meaning = enum { c, sysv, win64, efi, windows };
+    const Meaning = enum { c, sysv, win64, efi, windows, wasm };
     /// A panic may leave through each name with `-unwind` after it. The two rows of a name are neighbours.
     const table = blk: {
-        const plain = [_]struct { []const u8, Meaning }{ .{ "C", .c }, .{ "system", .c }, .{ "cdecl", .c }, .{ "sysv64", .sysv }, .{ "win64", .win64 }, .{ "efiapi", .efi }, .{ "stdcall", .windows }, .{ "fastcall", .windows } };
+        const plain = [_]struct { []const u8, Meaning }{ .{ "C", .c }, .{ "system", .c }, .{ "cdecl", .c }, .{ "sysv64", .sysv }, .{ "win64", .win64 }, .{ "efiapi", .efi }, .{ "stdcall", .windows }, .{ "fastcall", .windows }, .{ "llvm-intrinsic", .wasm } };
         var all: [plain.len * 2]struct { []const u8, Meaning } = undefined;
         for (plain, 0..) |x, i| all[2 * i ..][0..2].* = .{ .{ x[0], x[1] }, .{ x[0] ++ "-unwind", x[1] } };
         break :blk all;
@@ -99,6 +99,8 @@ pub const Foreign = struct {
             .efi => if (intel) .win64 else system,
             // Only 32-bit code tells these from C's.
             .windows => if (system == .win64) system else null,
+            // An instruction that the writer of a module knows takes its operands as a host's function does.
+            .wasm => if (system == .wasm32) system else null,
         };
     }
     /// A panic that reaches the end of such a function ends the program.
@@ -140,6 +142,8 @@ pub const Options = struct {
 /// attribute. To C a `repr(C)` record is a struct, which matters unless it fills a whole word.
 pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bool) !ty.Ty {
     if (!records_api.nominal(ts, t) or !try values.inMemory(ts, records, t)) return t;
+    // `aggregate` finds the scalar in a record there.
+    if (c and ts.word() == 4) return t;
     var at = t;
     var structure = false;
     // The field of a union or an enum may hold bytes that are no value of it. Loads and stores keep every bit.
@@ -292,8 +296,8 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi, .u64, .u64 } };
     if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     // A slice pointer is a record of two words.
-    if (slices.fat(ts, records, t)) return .{ .len = if (row.records == .integer) 0 else 2 };
-    if (!records_api.nominal(ts, t)) return .one(.u64);
+    if (slices.fat(ts, records, t)) return .{ .len = if (row.records == .integer or row.records == .scalar) 0 else 2 };
+    if (!records_api.nominal(ts, t)) return .one(if (row.records == .scalar and try places.width(ts, t, records) <= 4) .u32 else .u64);
     return aggregate.registers(row, ts, records, t);
 }
 
@@ -320,6 +324,7 @@ pub const Cursor = struct {
         return false;
     }
     fn push(cur: *Cursor, size: u64, alignment: u32) !Stack {
+        if (cur.target == .wasm32) return error.GapStackArguments;
         const slot: u32 = if (cur.unnamed) 8 else convention.of(cur.target).slot;
         if (size > std.math.maxInt(u24) - 32 or cur.bytes > std.math.maxInt(u24) - 32 - size) return error.ArgumentAreaTooLarge;
         const offset = std.mem.alignForward(u32, cur.bytes, @max(slot, alignment));
@@ -422,6 +427,10 @@ pub const Plan = struct {
                 .argument => {
                     start.gp = 1;
                     plan.output = .u64;
+                    if (row.records == .scalar) {
+                        plan.params[0] = .u32;
+                        plan.output = .void;
+                    }
                 },
             }
         } else if (regs.len > 2) {
@@ -447,6 +456,7 @@ pub const Plan = struct {
         const n = try words(ts, t, p.c != null, p.records);
         if (p.c) |*c| {
             const passed = try c.cursor.next(ts, p.records, try carrier(ts, p.records, t, true));
+            if (passed == .pointer and ts.word() == 4) p.params[p.count] = .u32;
             if (passed == .registers) {
                 const r = passed.registers;
                 for (r.types[0..r.len], p.count + @intFromBool(r.pad)..) |part, i| p.params[i] = part;
@@ -494,7 +504,7 @@ comptime {
     // C register arguments never reach the spill rule of `offset`.
     for (std.enums.values(Target)) |target| {
         const row = convention.of(target);
-        if (row.gp.len + row.fp.len + 1 >= limit) @compileError("too many argument registers for one SSA header");
+        if (row.gp.len + (if (row.positional) 0 else row.fp.len) + 1 >= limit) @compileError("too many argument registers for one SSA header");
     }
 }
 

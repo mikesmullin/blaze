@@ -3,9 +3,9 @@ const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
 const layout = @import("../../layout/mod.zig");
 
-fn signedMin(p: ty.Prim) ?u128 {
+fn signedMin(p: ty.Prim, word: u8) ?u128 {
     return switch (p) {
-        .i8, .i16, .i32, .i64, .i128, .isize => @as(u128, 1) << @intCast(layout.primitive(p).size * 8 - 1),
+        .i8, .i16, .i32, .i64, .i128, .isize => @as(u128, 1) << @intCast(layout.primitive(p, word).size * 8 - 1),
         .u8, .u16, .u32, .u64, .u128, .usize, .f16, .f32, .f64, .f128, .never, .str, .bool, .char => null,
     };
 }
@@ -20,7 +20,7 @@ fn compare(s: anytype, o: hir.Origin, value: g.Operand, t: ty.Ty, bits: u128) an
 pub fn neg(s: anytype, o: hir.Origin, dest: g.Place, t: ty.Ty, value: g.Operand) anyerror!void {
     if (s.ts.tag(t) != .prim) return error.GapOverloadedNeg;
     if (s.overflow) {
-        if (signedMin(s.ts.get(t).prim)) |min| {
+        if (signedMin(s.ts.get(t).prim, s.ts.word())) |min| {
             try s.assertion(try compare(s, o, value, t, min), false, .overflow_neg, o);
         }
     }
@@ -45,7 +45,7 @@ pub fn binary(s: anytype, o: hir.Origin, dest: g.Place, op: hir.Op, t: ty.Ty, lh
             // Both traps are mandatory even when overflow checking is off.
             const zero = try compare(s, o, rhs, t, 0);
             try s.assertion(zero, false, if (op == .div) .div_by_zero else .rem_by_zero, o);
-            if (signedMin(s.ts.get(t).prim)) |min| {
+            if (signedMin(s.ts.get(t).prim, s.ts.word())) |min| {
                 const negative_one = try compare(s, o, rhs, t, ~@as(u128, 0));
                 const minimum = try compare(s, o, lhs, t, min);
                 const both = try s.temp(.bool, o);

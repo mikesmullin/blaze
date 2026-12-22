@@ -29,6 +29,10 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, mo
         .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
         .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
         .x86_64_linux_musl => .{ .x86_64_linux_musl = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
+        .wasm32 => blk: {
+            var fault: @import("../../codegen/wasm.zig").Fault = .{};
+            break :blk .{ .wasm32 = try @import("../../codegen/wasm.zig").compile(a, module, &.{}, &fault) };
+        },
     };
 }
 

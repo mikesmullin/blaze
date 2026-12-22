@@ -329,6 +329,7 @@ pub const Gap = error{
     GapSliceRvalue,
     GapSpread,
     GapSpreadArguments,
+    GapStackArguments,
     GapStartRuntime,
     GapStatement,
     GapStatic,

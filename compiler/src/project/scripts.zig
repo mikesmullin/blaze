@@ -119,6 +119,15 @@ const Making = struct {
     }
 };
 
+/// Null for a store that an earlier version of this program filled: its tools would confine by other limits.
+fn current(a: A, io: Io, home: S, opened: ?Replay) !?Replay {
+    var found = opened orelse return null;
+    const parts = try tools(a, io, home, found.store) orelse return found;
+    if (try parts.same(a, found.store)) return found;
+    found.close();
+    return null;
+}
+
 /// `store` for a command whose own back end is `native`: it makes again what another one made, and `Store.earlier`
 /// tells it which outputs stay.
 fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
@@ -142,7 +151,7 @@ pub const Command = struct {
         const known = try Making.knownOf(a, io, home, "tools");
         const making = try a.create(Making);
         making.* = .{ .a = a, .io = io, .w = w, .workers = workers, .home = home };
-        var published = try Replay.open(a, io, corpus, known) orelse first: {
+        var published = try current(a, io, home, try Replay.open(a, io, corpus, known)) orelse first: {
             // The library's own scripts run before anything is built on it.
             const dir = try path.join(a, &.{ corpus, "host" });
             try Io.Dir.cwd().createDirPath(io, dir);

@@ -15,7 +15,15 @@ pub const Dep = struct {
     kind: enum { normal, build, dev } = .normal,
 };
 pub const Feature = struct { name: S, values: []const S };
-pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build }, required: []const S = &.{} };
+pub const Target = struct {
+    edition: ?Edition = null,
+    name: S,
+    path: S,
+    kind: enum { lib, bin, proc_macro, build },
+    /// A library that is also an image of its own, for whoever loads it.
+    dynamic: bool = false,
+    required: []const S = &.{},
+};
 pub const Package = struct {
     name: S,
     version: S,

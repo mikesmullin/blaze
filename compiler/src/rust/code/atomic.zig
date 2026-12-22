@@ -47,7 +47,7 @@ pub const Spec = struct {
         if (elem == ty.Ty.bool or elem == ty.Ty.prim(.char)) return error.GapAtomicType;
         if (places.pointer(ts, elem)) {
             try places.thinWith(ts, elem, table);
-            return .{ .bits = 64 };
+            return .{ .bits = ts.word() * 8 };
         }
         if (@import("soft.zig").within(ts, table, elem)) return error.GapAtomicType;
         const int = try lower.Integer.any(ts, elem);

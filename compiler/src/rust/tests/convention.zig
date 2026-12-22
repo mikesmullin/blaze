@@ -145,7 +145,7 @@ const Types = struct {
         if (self.table.contains(term)) return term;
         const infos = try self.a.alloc(layout.Layout, fields.len);
         for (fields, infos) |field, *info| info.* = switch (self.ts.tag(field)) {
-            .ptr => layout.primitive(.u64),
+            .ptr => layout.primitive(.u64, 8),
             else => try @import("../code/values.zig").layoutOf(self.ts, &self.table, field),
         };
         try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.record(self.a, infos, .{ .c = true }), .c = true });
@@ -362,12 +362,14 @@ test "rust.code convention rows place arguments and results as their documents s
             .aapcs64 = "g0 g1 g2 g3 g4 g5 g6 g7 [0:1] [8:1]",
             .sysv = "g0 g1 g2 g3 g4 g5 [0:1] [8:1] [16:1] [24:1]",
             .win64 = "g0 g1 g2 g3 [0:1] [8:1] [16:1] [24:1] [32:1] [40:1]",
+            .wasm32 = "g0 g1 g2 g3 g4 g5 g6 g7 g8 g9",
         }) },
         .{ .args = &.{ .u64, .u128, .f64, .f32, .u64, .u64, .u64, .u128, .u64 }, .expected = .init(.{
             .apple_arm64 = "g0 g1+g2 v0 v1 g3 g4 g5 g6+g7 [0:8]",
             .aapcs64 = "g0 g2+g3 v0 v1 g4 g5 g6 [0:16] [16:8]",
             .sysv = "g0 g1+g2 v0 v1 g3 g4 g5 [0:16] [16:8]",
             .win64 = "g0 *g1 v2 v3 [0:8] [8:8] [16:8] *[24] [32:8]",
+            .wasm32 = "g0 g1+g2 v3 v4 g5 g6 g7 g8+g9 g10",
         }) },
         // A register left by an argument that did not fit is reused only by SysV.
         .{ .args = &.{ .u64, .u64, .u64, .u64, .u64, .u128, .u64 }, .expected = .init(.{
@@ -375,18 +377,21 @@ test "rust.code convention rows place arguments and results as their documents s
             .aapcs64 = "g0 g1 g2 g3 g4 g6+g7 [0:8]",
             .sysv = "g0 g1 g2 g3 g4 [0:16] g5",
             .win64 = "g0 g1 g2 g3 [0:8] *[8] [16:8]",
+            .wasm32 = "g0 g1 g2 g3 g4 g5+g6 g7",
         }) },
         .{ .args = &.{ .Singles, .Small, .WordDouble, .DoubleWord, .Doubles, .Large, .f64 }, .expected = .init(.{
             .apple_arm64 = "v0+v1 g0 g1+g2 g3+g4 v2+v3 *g5 v4",
             .aapcs64 = "v0+v1 g0 g1+g2 g3+g4 v2+v3 *g5 v4",
             .sysv = "v0 g0 g1+v1 v2+g2 v3+v4 [0:24] v5",
             .win64 = "g0 g1 *g2 *g3 *[0] *[8] [16:8]",
+            .wasm32 = "*g0 *g1 *g2 *g3 *g4 *g5 v6",
         }) },
         .{ .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .Doubles, .f64, .Singles, .f32, .u8 }, .expected = .init(.{
             .apple_arm64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
             .aapcs64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
             .sysv = "v0 v1 v2 v3 v4 v5 v6 [0:16] v7 [16:8] [24:4] g0",
             .win64 = "v0 v1 v2 v3 [0:8] [8:8] [16:8] *[24] [32:8] [40:8] [48:4] [56:1]",
+            .wasm32 = "v0 v1 v2 v3 v4 v5 v6 *g7 v8 *g9 v10 g11",
         }) },
         // Checked against clang: Apple packs scalars and float records, never other records.
         .{ .args = &.{ .Words, .Words, .Words, .Words, .u8, .Bytes, .Bytes, .u8 }, .expected = .init(.{
@@ -394,30 +399,35 @@ test "rust.code convention rows place arguments and results as their documents s
             .aapcs64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:1] [8:2] [16:2] [24:1]",
             .sysv = "g0+g1 g2+g3 g4+g5 [0:16] [16:1] [24:2] [32:2] [40:1]",
             .win64 = "*g0 *g1 *g2 *g3 [0:1] [8:2] [16:2] [24:1]",
+            .wasm32 = "*g0 *g1 *g2 *g3 g4 *g5 *g6 g7",
         }) },
         .{ .args = &.{ .Doubles, .Doubles, .Doubles, .Doubles, .Singles, .Singles, .f32 }, .expected = .init(.{
             .apple_arm64 = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
             .aapcs64 = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
             .sysv = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
             .win64 = "*g0 *g1 *g2 *g3 [0:8] [8:8] [16:4]",
+            .wasm32 = "*g0 *g1 *g2 *g3 *g4 *g5 v6",
         }) },
         .{ .args = &.{ .Three, .Rect, .Floats, .Lone, .Nested, .Twelve, .Mixed }, .expected = .init(.{
             .apple_arm64 = "v0+v1+v2 v3+v4+v5+v6 [0:16] [16:8] g0 g1+g2 g3+g4",
             .aapcs64 = "v0+v1+v2 v3+v4+v5+v6 [0:16] [16:8] g0 g1+g2 g3+g4",
             .sysv = "v0+v1 [0:32] v2+v3 v4 g0 g1+g2 g3+v5",
             .win64 = "*g0 *g1 *g2 g3 [0:8] *[8] *[16]",
+            .wasm32 = "*g0 *g1 *g2 v3 *g4 *g5 *g6",
         }) },
         .{ .args = &.{ .u64, .Wide, .u64, .Trio, .Odd }, .expected = .init(.{
             .apple_arm64 = "g0 g1+g2 g3 v0+v1+v2 g4",
             .aapcs64 = "g0 g2+g3 g4 v0+v1+v2 g5",
             .sysv = "g0 g1+g2 g3 [0:24] g4",
             .win64 = "g0 *g1 g2 *g3 *[0]",
+            .wasm32 = "g0 *g1 g2 *g3 *g4",
         }) },
         .{ .args = &.{ .Words, .Words, .Words, .Words, .u64, .Wide }, .expected = .init(.{
             .apple_arm64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:8] [16:16]",
             .aapcs64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:8] [16:16]",
             .sysv = "g0+g1 g2+g3 g4+g5 [0:16] [16:8] [32:16]",
             .win64 = "*g0 *g1 *g2 *g3 [0:8] *[8]",
+            .wasm32 = "*g0 *g1 *g2 *g3 g4 *g5",
         }) },
         // As rustc 1.102 passes them.
         .{ .args = &.{ .i32, .Slice, .Empty, .u64, .u64, .u64, .Slice, .i32, .Slice }, .expected = .init(.{
@@ -425,12 +435,14 @@ test "rust.code convention rows place arguments and results as their documents s
             .aapcs64 = "g0 g1+g2  g3 g4 g5 g6+g7 [0:4] [8:16]",
             .sysv = "g0 g1+g2  g3 g4 g5 [0:16] [16:4] [24:16]",
             .win64 = "g0 *g1 GapCEmptyArgument g2 g3 [0:8] *[8] [16:4] *[24]",
+            .wasm32 = "g0 *g1  g2 g3 g4 *g5 g6 *g7",
         }) },
         .{ .args = &.{ .u64, .i32, .f64, .i64 }, .named = 1, .expected = .init(.{
             .apple_arm64 = "g0 [0:4] [8:8] [16:8]",
             .aapcs64 = "g0 g1 v0 g2",
             .sysv = "g0 g1 v0 g2",
             .win64 = "g0 g1 v2 g3",
+            .wasm32 = "g0 GapStackArguments GapStackArguments GapStackArguments",
         }) },
     }) |row| {
         var buffer: [arity]ty.Ty = undefined;
@@ -445,24 +457,24 @@ test "rust.code convention rows place arguments and results as their documents s
     }
     // `*` marks a result in memory, before the type that the call itself returns.
     inline for ([_]struct { Kind, []const u8 }{
-        .{ .u128, "pair64 pair64 pair64 pair64" },
-        .{ .f32, "f32 f32 f32 f32" },
-        .{ .f128, "pair_quad pair_quad pair_quad *u64" },
-        .{ .Small, "u64 u64 u64 u64" },
-        .{ .Singles, "pair_ff pair_ff f64 u64" },
-        .{ .Words, "pair64 pair64 pair64 *u64" },
-        .{ .Slice, "pair64 pair64 pair64 *u64" },
-        .{ .Empty, "void void void void" },
-        .{ .Doubles, "pair_ff pair_ff pair_ff *u64" },
-        .{ .WordDouble, "pair64 pair64 pair_if *u64" },
-        .{ .DoubleWord, "pair64 pair64 pair_fi *u64" },
-        .{ .Large, "*void *void *u64 *u64" },
-        .{ .Three, "floats3 floats3 pair_ff *u64" },
-        .{ .Floats, "floats4 floats4 pair_ff *u64" },
-        .{ .Rect, "floats4 floats4 *u64 *u64" },
-        .{ .Lone, "f64 f64 f64 u64" },
-        .{ .Mixed, "pair64 pair64 pair_if *u64" },
-        .{ .Odd, "u64 u64 u64 *u64" },
+        .{ .u128, "pair64 pair64 pair64 pair64 pair64" },
+        .{ .f32, "f32 f32 f32 f32 f32" },
+        .{ .f128, "pair_quad pair_quad pair_quad *u64 *void" },
+        .{ .Small, "u64 u64 u64 u64 *void" },
+        .{ .Singles, "pair_ff pair_ff f64 u64 *void" },
+        .{ .Words, "pair64 pair64 pair64 *u64 *void" },
+        .{ .Slice, "pair64 pair64 pair64 *u64 *void" },
+        .{ .Empty, "void void void void void" },
+        .{ .Doubles, "pair_ff pair_ff pair_ff *u64 *void" },
+        .{ .WordDouble, "pair64 pair64 pair_if *u64 *void" },
+        .{ .DoubleWord, "pair64 pair64 pair_fi *u64 *void" },
+        .{ .Large, "*void *void *u64 *u64 *void" },
+        .{ .Three, "floats3 floats3 pair_ff *u64 *void" },
+        .{ .Floats, "floats4 floats4 pair_ff *u64 *void" },
+        .{ .Rect, "floats4 floats4 *u64 *u64 *void" },
+        .{ .Lone, "f64 f64 f64 u64 f64" },
+        .{ .Mixed, "pair64 pair64 pair_if *u64 *void" },
+        .{ .Odd, "u64 u64 u64 *u64 *void" },
     }) |row| {
         var out: std.Io.Writer.Allocating = .init(a);
         for (std.enums.values(Target), 0..) |target, i| {

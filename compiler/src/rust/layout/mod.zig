@@ -1,4 +1,4 @@
-//! 64-bit targets. Offsets are indexed by declaration order.
+//! `word` is how many bytes an address has. Offsets are indexed by declaration order.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const Repr = @import("../types/query.zig").Adt.Repr;
@@ -71,7 +71,7 @@ pub const Layout = struct {
 fn scalar(width: u8) Layout {
     return .{ .size = width, .alignment = width, .class = .scalar };
 }
-pub fn primitive(p: ty.Prim) Layout {
+pub fn primitive(p: ty.Prim, word: u8) Layout {
     return switch (p) {
         .never => .{ .uninhabited = true },
         .str => .{ .metadata = .length },
@@ -80,14 +80,15 @@ pub fn primitive(p: ty.Prim) Layout {
         .u8, .i8 => scalar(1),
         .u16, .i16, .f16 => scalar(2),
         .u32, .i32, .f32 => scalar(4),
-        .u64, .i64, .f64, .usize, .isize => scalar(8),
+        .u64, .i64, .f64 => scalar(8),
+        .usize, .isize => scalar(word),
         .u128, .i128, .f128 => scalar(16),
     };
 }
-pub fn pointer(nonnull: bool, metadata: Metadata) Layout {
+pub fn pointer(word: u8, nonnull: bool, metadata: Metadata) Layout {
     const wide = metadata == .length or metadata == .vtable;
-    var out: Layout = if (wide) .{ .size = 16, .alignment = 8, .class = .pair, .offsets = &.{ 0, 8 } } else scalar(8);
-    if (nonnull or metadata == .vtable) out.niche = .{ .offset = if (nonnull) 0 else 8, .width = 8, .start = 1, .end = std.math.maxInt(u64) };
+    var out: Layout = if (wide) .{ .size = 2 * word, .alignment = word, .class = .pair, .offsets = if (word == 8) &.{ 0, 8 } else &.{ 0, 4 } } else scalar(word);
+    if (nonnull or metadata == .vtable) out.niche = .{ .offset = if (nonnull) 0 else word, .width = word, .start = 1, .end = mask(word) };
     return out;
 }
 fn bounded(n: u128) !u64 {
@@ -272,10 +273,10 @@ test "rust.layout oracle A through S and overflow" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const byte = primitive(.u8);
-    const word = primitive(.u32);
-    const wide = primitive(.u64);
-    const fields = &[_]Layout{ byte, wide, primitive(.u16) };
+    const byte = primitive(.u8, 8);
+    const word = primitive(.u32, 8);
+    const wide = primitive(.u64, 8);
+    const fields = &[_]Layout{ byte, wide, primitive(.u16, 8) };
     const Case = struct { repr: Repr, size: u64, alignment: u32, offsets: [3]u64 };
     for ([_]Case{
         .{ .repr = .{}, .size = 16, .alignment = 8, .offsets = .{ 10, 0, 8 } },
@@ -296,10 +297,10 @@ test "rust.layout oracle A through S and overflow" {
     try t.expectEqual(16, f.alignment);
     const k = try record(a, &.{ byte, try array(byte, 8), word }, .{});
     try t.expectEqualSlices(u64, &.{ 12, 0, 8 }, k.offsets);
-    const l = try record(a, &.{ byte, primitive(.bool), primitive(.u16) }, .{});
+    const l = try record(a, &.{ byte, primitive(.bool, 8), primitive(.u16, 8) }, .{});
     try t.expectEqualSlices(u64, &.{ 2, 3, 0 }, l.offsets);
-    const flag = primitive(.bool);
-    const half = primitive(.u16);
+    const flag = primitive(.bool, 8);
+    const half = primitive(.u16, 8);
     const Example = struct { fields: []const Layout, offsets: []const u64, size: u64, alignment: u32 };
     for ([_]Example{
         .{ .fields = &.{ byte, flag }, .offsets = &.{ 1, 0 }, .size = 2, .alignment = 1 },
@@ -314,7 +315,7 @@ test "rust.layout oracle A through S and overflow" {
         try t.expectEqual(example.size, result.size);
         try t.expectEqual(example.alignment, result.alignment);
     }
-    const address = pointer(true, .none);
+    const address = pointer(8, true, .none);
     // rustc's offsets for `struct S<T: ?Sized> { .., e: T }`.
     for ([_]Example{
         .{ .fields = &.{ byte, word, flag, half, wide }, .offsets = &.{ 7, 0, 6, 4, 8 }, .size = 16, .alignment = 8 },
@@ -322,7 +323,7 @@ test "rust.layout oracle A through S and overflow" {
         .{ .fields = &.{ byte, word }, .offsets = &.{ 0, 4 }, .size = 8, .alignment = 4 },
         .{ .fields = &.{ byte, flag }, .offsets = &.{ 0, 1 }, .size = 2, .alignment = 1 },
         .{ .fields = &.{ flag, byte, address, word, flag }, .offsets = &.{ 12, 13, 0, 8, 14 }, .size = 16, .alignment = 8 },
-        .{ .fields = &.{ flag, byte, address, word, primitive(.u128) }, .offsets = &.{ 12, 13, 0, 8, 16 }, .size = 32, .alignment = 16 },
+        .{ .fields = &.{ flag, byte, address, word, primitive(.u128, 8) }, .offsets = &.{ 12, 13, 0, 8, 16 }, .size = 32, .alignment = 16 },
     }) |example| {
         const result = try unsizable(a, example.fields, .{});
         try t.expectEqualSlices(u64, example.offsets, result.offsets);

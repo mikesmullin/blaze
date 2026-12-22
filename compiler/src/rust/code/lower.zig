@@ -45,7 +45,7 @@ pub const Integer = struct {
             .f32, .f64, .f128 => return error.GapFloat,
             .str, .never => return error.GapNonInteger,
         };
-        return .{ .bits = @intCast(layout.primitive(p).size * 8), .signed = signed };
+        return .{ .bits = @intCast(layout.primitive(p, ts.word()).size * 8), .signed = signed };
     }
 
     /// As `of`, or the whole width of an integer that is a pair.
@@ -437,11 +437,11 @@ pub const Context = struct {
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim, .arbitrary_int => try layout.widths.scalar(c.ts, item),
                     .fn_def => .{},
-                    .fn_ptr => layout.primitive(.usize),
+                    .fn_ptr => layout.primitive(.usize, c.ts.word()),
                     .ref, .ptr => blk_ptr: {
-                        if (slices.fat(c.ts, c.records, item)) break :blk_ptr .{ .size = 16, .alignment = 8 };
+                        if (slices.fat(c.ts, c.records, item)) break :blk_ptr .{ .size = 2 * @as(u64, c.ts.word()), .alignment = c.ts.word() };
                         try places.thinWith(c.ts, item, c.records);
-                        break :blk_ptr layout.primitive(.usize);
+                        break :blk_ptr layout.primitive(.usize, c.ts.word());
                     },
                     .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, c.records, item),

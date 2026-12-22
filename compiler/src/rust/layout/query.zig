@@ -56,7 +56,7 @@ pub fn Cache(comptime Q: type) type {
         const Sub = struct { term: ty.Term, args: ty.List };
 
         pub fn get(self: *Self, t: ty.Ty) anyerror!Layout {
-            if (self.types.tag(t) == .prim) return layout.primitive(self.types.get(t).prim);
+            if (self.types.tag(t) == .prim) return layout.primitive(self.types.get(t).prim, self.types.word());
             if (self.depth >= 256) return error.GapLayoutDepth;
             const entry = try self.answers.getOrPut(self.arena, t);
             if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;
@@ -73,10 +73,10 @@ pub fn Cache(comptime Q: type) type {
         fn compute(self: *Self, t: ty.Ty) anyerror!Layout {
             const ts = self.types;
             switch (ts.get(t)) {
-                .prim => |p| return layout.primitive(p),
-                .ref => |r| return layout.pointer(true, try self.metadata(r.ty)),
-                .ptr => |p| return layout.pointer(false, try self.metadata(p.ty)),
-                .fn_ptr => return layout.pointer(true, .none),
+                .prim => |p| return layout.primitive(p, ts.word()),
+                .ref => |r| return layout.pointer(ts.word(), true, try self.metadata(r.ty)),
+                .ptr => |p| return layout.pointer(ts.word(), false, try self.metadata(p.ty)),
+                .fn_ptr => return layout.pointer(ts.word(), true, .none),
                 .fn_def => return self.get(.unit),
                 .array => |a| return layout.array(try self.get(a.elem), try length(ts, a.len)),
                 .slice => |s| {
@@ -158,7 +158,11 @@ pub fn Cache(comptime Q: type) type {
         }
 
         fn enumLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
-            return layout.enumeration(self.arena, try self.variantsOf(def, args), def.repr);
+            var repr = def.repr;
+            if (self.types.word() == 4) if (repr.int) |p| {
+                repr.int = if (p == .usize) .u32 else if (p == .isize) .i32 else p;
+            };
+            return layout.enumeration(self.arena, try self.variantsOf(def, args), repr);
         }
 
         /// The first padding byte of a struct or union; see `layout.gap`.
@@ -209,7 +213,7 @@ pub fn Cache(comptime Q: type) type {
             if (p.kind == .non_null) {
                 const base = self.types.get(p.ty);
                 if (base != .ptr) return error.InvalidPatternBase;
-                return layout.pointer(true, try self.metadata(base.ptr.ty));
+                return layout.pointer(self.types.word(), true, try self.metadata(base.ptr.ty));
             }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
             const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);

@@ -390,6 +390,8 @@ pub const Module = struct {
     data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
     sections: std.ArrayListUnmanaged(Section) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    /// How many bytes an address in data has: 8 or 4.
+    word: u8 = 8,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
@@ -491,7 +493,7 @@ pub const Module = struct {
     /// higher, so the list stays sorted for the image's chains.
     pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
         const list = self.data_pointers.items;
-        if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
+        if (pointer.at % self.word != 0 or @as(u64, pointer.at) + self.word > self.globals.items.len or self.globals_alignment < self.word) return error.InvalidDataPointer;
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
         switch (pointer.target) {
             .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,

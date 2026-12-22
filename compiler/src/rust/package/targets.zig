@@ -159,6 +159,9 @@ const Source = struct {
             .edition = if (lib) |t| try edition(t) else null,
             .name = name,
             .path = path,
+            .dynamic = if (lib) |t| for (t.list("crate-type") orelse t.list("crate_type") orelse &.{}) |kind| {
+                if (eq(kind, "cdylib")) break true;
+            } else false else false,
         };
     }
 

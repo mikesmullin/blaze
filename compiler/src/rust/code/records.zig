@@ -14,7 +14,7 @@ const Pair = @import("wide.zig").Pair;
 
 const values = @import("values.zig");
 fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
-    const int = lower.Integer.of(ts, t) catch return 8;
+    const int = lower.Integer.of(ts, t) catch return ts.word();
     return int.bytes();
 }
 fn wordField(ts: ty.Types, t: ty.Ty) bool {
@@ -83,7 +83,7 @@ pub const Record = struct {
         }
         if (info.offsets[0] != 0) return false;
         for (rec.fields, info.offsets) |field, at| {
-            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field, info.size)) registerWidth(ts, field) else return false;
+            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field, if (rec.fields.len == 1) info.size else ts.word())) registerWidth(ts, field) else return false;
             if ((size > 4 and rec.fields.len != 1) or size > info.size or at > info.size - size or at % size != 0 or info.alignment < size) return false;
         }
         return true;
@@ -133,7 +133,7 @@ pub const Record = struct {
         if (rec.number()) |int| return values.put(c, dest, .{ .word = try int.narrow(c.b, v) });
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
-            const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = 64 } else try lower.Integer.of(c.ts, field);
+            const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = c.ts.word() * 8 } else try lower.Integer.of(c.ts, field);
             parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
         try values.put(c, dest, if (rec.fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
@@ -377,7 +377,7 @@ test "rust.code record field projections preserve both words" {
     for (1..3) |arity| {
         if (arity == 1) {
             const fields = &[_]ty.Ty{.prim(.u64)};
-            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true }) });
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64, 8)}, .{ .c = true }) });
         } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
         var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
         const locals = try a.dupe(g.LocalInfo, body.locals);

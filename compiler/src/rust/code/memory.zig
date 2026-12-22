@@ -1,4 +1,4 @@
-//! Little-endian, 64-bit constant-evaluation memory. A pointer's bytes encode
+//! Little-endian constant-evaluation memory. A pointer's bytes encode
 //! only its offset. Its allocation identity must never become an integer.
 const std = @import("std");
 const A = std.mem.Allocator;
@@ -65,6 +65,8 @@ pub const Memory = struct {
     tags: std.ArrayList(u32) = .empty,
     /// The last allocation whose bytes are kept, or zero.
     top: u32 = 0,
+    /// How many bytes an address has: 8 or 4.
+    word: u8 = 8,
 
     pub fn deinit(self: *Memory, a: A) void {
         self.allocations.deinit(a);
@@ -207,24 +209,41 @@ pub const Memory = struct {
     }
 
     pub fn writePointer(self: *Memory, p: Pointer, alignment: u32, value: Pointer) Error!void {
-        const pos = try self.access(p, 8, alignment, true);
+        const pos = try self.access(p, self.word, @min(alignment, self.word), true);
         // A raw pointer can be dangling. Only dereferencing checks liveness.
         if (value.id > self.allocations.items.len) return error.UnknownAllocation;
-        std.mem.writeInt(u64, self.bytes.items[pos..][0..8], value.offset, .little);
-        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value.id, i);
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, value.offset, .little);
+        @memcpy(self.bytes.items[pos..][0..self.word], encoded[0..self.word]);
+        for (self.tags.items[pos..][0..self.word], 0..) |*tag, i| tag.* = pointerTag(value.id, i);
     }
 
     pub fn readPointer(self: *const Memory, p: Pointer, alignment: u32) Error!Pointer {
-        const pos = try self.access(p, 8, alignment, false);
+        const pos = try self.access(p, self.word, @min(alignment, self.word), false);
         const id = self.tags.items[pos] >> 3;
-        for (self.tags.items[pos..][0..8], 0..) |tag, i| {
+        for (self.tags.items[pos..][0..self.word], 0..) |tag, i| {
             if (tag == uninitialized) return error.Uninitialized;
             if (tag != pointerTag(id, i)) return error.PartialPointer;
         }
-        return .{
-            .id = id,
-            .offset = std.mem.readInt(u64, self.bytes.items[pos..][0..8], .little),
-        };
+        var encoded: [8]u8 = @splat(0);
+        @memcpy(encoded[0..self.word], self.bytes.items[pos..][0..self.word]);
+        return .{ .id = id, .offset = std.mem.readInt(u64, &encoded, .little) };
+    }
+
+    /// The second word of a wide pointer at `p`.
+    pub fn beside(self: *const Memory, p: Pointer) Error!Pointer {
+        return self.offset(p, self.word);
+    }
+    /// A length or an address without provenance.
+    pub fn readWord(self: *const Memory, p: Pointer, alignment: u32) Error!u64 {
+        return @intCast(try self.read(p, self.word, @min(alignment, self.word)));
+    }
+    pub fn writeWord(self: *Memory, p: Pointer, alignment: u32, n: u64) Error!void {
+        return self.write(p, self.word, @min(alignment, self.word), n);
+    }
+    /// The bits of `n` that an address has.
+    pub fn cut(self: *const Memory, n: u64) u64 {
+        return if (self.word == 8) n else @as(u32, @truncate(n));
     }
 
     /// An allocation's contents: its bytes, the ranges without a value, and its whole pointers.
@@ -261,10 +280,10 @@ pub const Memory = struct {
                 try undef.append(a, .{ .start = @intCast(start), .len = @intCast(i - start) });
                 continue;
             }
-            if (tags.len - i < 8) return error.PartialPointer;
+            if (tags.len - i < self.word) return error.PartialPointer;
             const p = try self.readPointer(.{ .id = id, .offset = i }, 1);
             try pointers.append(a, .{ .offset = @intCast(i), .target = p.id });
-            i += 8;
+            i += self.word;
         }
         const spans = try undef.toOwnedSlice(a);
         errdefer a.free(spans);

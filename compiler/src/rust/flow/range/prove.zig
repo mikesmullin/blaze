@@ -47,13 +47,13 @@ const Step = struct {
 };
 const State = struct { cells: []Id, facts: terms.Facts };
 
-pub fn primRange(p: ty.Prim) ?struct { lo: i130, hi: i130 } {
+pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
     return switch (p) {
         .bool => .{ .lo = 0, .hi = 1 },
         .char => .{ .lo = 0, .hi = 0x10ffff },
-        .u8, .u16, .u32, .u64, .u128, .usize => .{ .lo = 0, .hi = (@as(i130, 1) << @intCast(layout.primitive(p).size * 8)) - 1 },
+        .u8, .u16, .u32, .u64, .u128, .usize => .{ .lo = 0, .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1 },
         .i8, .i16, .i32, .i64, .i128, .isize => blk: {
-            const top = @as(i130, 1) << @intCast(layout.primitive(p).size * 8 - 1);
+            const top = @as(i130, 1) << @intCast(layout.primitive(p, word).size * 8 - 1);
             break :blk .{ .lo = -top, .hi = top - 1 };
         },
         .str, .never, .f16, .f32, .f64, .f128 => null,
@@ -87,13 +87,13 @@ fn Walk(comptime Q: type) type {
         labels: []Step = &.{},
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
-            if (w.ts.tag(t) == .prim) if (primRange(w.ts.get(t).prim)) |r| return .{ .lo = r.lo, .hi = r.hi };
+            if (w.ts.tag(t) == .prim) if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
             // Pointers, records and floats have identity, not order.
             return .{ .lo = std.math.minInt(i130), .hi = std.math.maxInt(i130) };
         }
 
         fn integer(w: *W, t: T) bool {
-            return w.ts.tag(t) == .prim and primRange(w.ts.get(t).prim) != null;
+            return w.ts.tag(t) == .prim and primRange(w.ts.get(t).prim, w.ts.word()) != null;
         }
 
         fn langIs(w: *W, d: ids.Def, item: anytype) bool {
@@ -368,9 +368,9 @@ fn Walk(comptime Q: type) type {
 
         fn signed(w: *W, t: T, bits: u128) i130 {
             const p = w.ts.get(t).prim;
-            const r = primRange(p).?;
+            const r = primRange(p, w.ts.word()).?;
             if (r.lo == 0) return @min(@as(i130, bits), r.hi);
-            const width: u8 = @intCast(layout.primitive(p).size * 8);
+            const width: u8 = @intCast(layout.primitive(p, w.ts.word()).size * 8);
             const low = @as(i130, bits) & ((@as(i130, 1) << width) - 1);
             return if (low > r.hi) low - (@as(i130, 1) << width) else low;
         }
@@ -545,7 +545,7 @@ fn Walk(comptime Q: type) type {
                             .a = @backingInt(l),
                             .b = @backingInt(r),
                             .lo = if (shifts) 0 else range.lo,
-                            .hi = if (shifts) layout.primitive(w.ts.get(t).prim).size * 8 - 1 else range.hi,
+                            .hi = if (shifts) layout.primitive(w.ts.get(t).prim, w.ts.word()).size * 8 - 1 else range.hi,
                         });
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 1 })) |n| try copies.append(w.a, .{ .to = n, .value = flag });
                     }
@@ -562,7 +562,7 @@ fn Walk(comptime Q: type) type {
                         },
                         .ptr_metadata => {
                             const k = w.t.get(in);
-                            result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(in), .lo = 0, .hi = primRange(.usize).?.hi });
+                            result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(in), .lo = 0, .hi = primRange(.usize, w.ts.word()).?.hi });
                         },
                     }
                 },
@@ -639,7 +639,7 @@ fn Walk(comptime Q: type) type {
                 } else if (w.langIs(f.def, .slice_len_fn) and args.len == 1) {
                     const p = try w.value(args[0]);
                     const k = w.t.get(p);
-                    result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(p), .lo = 0, .hi = primRange(.usize).?.hi });
+                    result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(p), .lo = 0, .hi = primRange(.usize, w.ts.word()).?.hi });
                     pure = true;
                 }
             }

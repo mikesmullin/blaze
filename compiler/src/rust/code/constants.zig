@@ -26,7 +26,7 @@ pub const Image = struct {
     alignment: u32,
     /// Ranges without a value, in order.
     undef: []const Contents.Span = &.{},
-    /// In order of offset. The eight bytes at an offset say where in the target the pointer is.
+    /// In order of offset. The word at an offset says where in the target the pointer is.
     pointers: []const Link = &.{},
     /// Where the module keeps it. Set when generated code first needs an address.
     home: ?Home = null,
@@ -59,8 +59,10 @@ pub const Image = struct {
     /// Read-only data cannot hold an address, so an image with pointers is a global that `Pool.finish` completes.
     pub const Home = struct { offset: u32, global: bool = false };
 
-    fn word(image: Image, at: usize) !u64 {
-        if (at + 8 > image.bytes.len) return error.InvalidConstantImage;
+    /// `n` is how many bytes a word has.
+    fn word(image: Image, at: usize, n: u8) !u64 {
+        if (at + n > image.bytes.len) return error.InvalidConstantImage;
+        if (n == 4) return std.mem.readInt(u32, image.bytes[at..][0..4], .little);
         return std.mem.readInt(u64, image.bytes[at..][0..8], .little);
     }
     fn link(image: Image, at: usize) ?ImageId {
@@ -228,7 +230,7 @@ pub const Pool = struct {
         if (it.missing) |err| return err;
         if (it.home != null) return if (writable and !it.writable and !it.static) error.GapSharedMutableImage;
         // The loader fills whole words.
-        const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
+        const alignment = if (it.pointers.len != 0) @max(it.alignment, pool.module.word) else it.alignment;
         if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
         const bytes: []const u8 = if (it.bytes.len == 0) &.{0} else it.bytes;
         // Read-only data shares a section whose alignment is 16.
@@ -277,24 +279,25 @@ pub const Pool = struct {
             const it = pool.image(id);
             for (it.pointers) |p| {
                 if (pool.image(p.target).function) |function| {
-                    if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
+                    if (try it.word(p.offset, pool.module.word) != 0) return error.InvalidFunctionAddress;
                     const instance = instances.get(function) orelse return error.GapInstance;
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = if (instance.symbol) |sym| .{ .external = .{ .sym = sym } } else .{ .function = try instance.pointer() } });
                     continue;
                 }
                 if (pool.image(p.target).external) |sym| {
-                    const distance = std.math.cast(i32, @as(i64, @bitCast(try it.word(p.offset)))) orelse return error.GapForeignStaticPointer;
+                    const n = try it.word(p.offset, pool.module.word);
+                    const distance = if (pool.module.word == 4) @as(i32, @bitCast(@as(u32, @intCast(n)))) else std.math.cast(i32, @as(i64, @bitCast(n))) orelse return error.GapForeignStaticPointer;
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .external = .{ .sym = sym, .distance = distance } } });
                     continue;
                 }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
                 if (pool.image(p.target).vtable) |view| {
-                    if (try it.word(p.offset) != 0) return error.InvalidVtable;
+                    if (try it.word(p.offset, pool.module.word) != 0) return error.InvalidVtable;
                     const all = view.span();
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .rodata = to.offset }, .tables = .{ .offset = all.offset, .len = all.len } });
                     continue;
                 }
-                const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
+                const offset = std.math.cast(u32, to.offset +| try it.word(p.offset, pool.module.word)) orelse return error.InvalidDataPointer;
                 try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset } });
             }
         }
@@ -307,7 +310,7 @@ pub const Pool = struct {
         for (starts, all) |*start, id| {
             const it = pool.image(id);
             const linked = it.pointers.len != 0;
-            start.* = .{ .bytes = it.bytes, .alignment = if (linked) @max(it.alignment, 8) else it.alignment, .linked = linked };
+            start.* = .{ .bytes = it.bytes, .alignment = if (linked) @max(it.alignment, pool.module.word) else it.alignment, .linked = linked };
         }
         try pool.module.placeThreads(pool.allocator, starts);
         const block = pool.module.threads;
@@ -456,7 +459,7 @@ fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
 }
 
 fn part(c: *lower.Context, it: Image, at: usize) !ssa.ValueId {
-    const n = try it.word(at);
+    const n = try it.word(at, c.ts.word());
     const to = it.link(at) orelse return c.b.constU64(n);
     if (c.pool.?.image(to).function) |function| return if (n == 0) dispatch.pointer(c, function) else error.InvalidFunctionAddress;
     const base = try address(c.pool.?, c.b, to);
@@ -480,7 +483,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {
     if (try find(c.pool, k)) |value| {
         const it = c.pool.?.image(value.image);
-        return .{ .lo = try part(c, it, 0), .hi = try part(c, it, 8) };
+        return .{ .lo = try part(c, it, 0), .hi = try part(c, it, c.ts.word()) };
     }
     const id = try target(c.pool, k);
     return .{ .lo = try address(c.pool.?, c.b, id), .hi = try c.b.constU64(try literalLength(c.ts, c.records, c.pool.?, k, id)) };
@@ -559,7 +562,7 @@ pub const Loaded = struct {
         for (it.undef) |span| try frame.mem.uninit(try frame.mem.offset(p, span.start), span.len);
         for (it.pointers) |link| {
             const to = try state.load(frame, link.target);
-            try frame.mem.writePointer(try frame.mem.offset(p, link.offset), 1, .{ .id = to.id, .offset = try it.word(link.offset) });
+            try frame.mem.writePointer(try frame.mem.offset(p, link.offset), 1, .{ .id = to.id, .offset = try it.word(link.offset, frame.ts.word()) });
         }
         if (!it.writable) try frame.mem.freeze(p);
         return p;
@@ -601,7 +604,7 @@ pub const Loaded = struct {
         const id = try target(state.pool, k);
         try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, id));
         if (slices.fat(frame.ts, frame.table, k.ty)) {
-            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
+            try frame.mem.writeWord(try frame.mem.beside(dst.address), dst.by(8), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
         }
     }
 };

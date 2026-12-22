@@ -162,6 +162,8 @@ pub const Dispatch = struct {
             const owner = q.parent(f.def) orelse return key;
             if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
         }
+        if (replaceable == null and queue.out.target == .wasm32 and !has(q, f.def, "rustc_std_internal_symbol"))
+            if (@import("../../codegen/wasm/module.zig").instructions.has(symbolName(q, f.def))) return key;
         try self.index(queue);
         const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
@@ -453,13 +455,22 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?co
         return b.finish();
     };
     const inner = try registers(a, ts, to.signature, opts);
-    if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    // An address of four bytes crosses Rust's convention in a whole word and C's in half of one.
+    const narrow = ts.word() == 4;
+    if (to.location or outer.params.len != inner.params.len or !joins(outer.result, inner.result, narrow)) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
-    for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    for (args[0..outer.params.len], outer.params, inner.params, 0..) |*arg, from, into, i| {
+        if (!joins(from, into, narrow)) return error.GapInternalSymbolAbi;
+        arg.* = try @import("../code/floats.zig").bits(&b, try b.param(@intCast(i)), into);
+    }
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);
     const types = ts.items(ts.get(declared).sig.tys);
-    if (types[types.len - 1].term() == T.never) try b.trap() else try b.ret(if (outer.result == .void) null else value);
+    if (types[types.len - 1].term() == T.never) try b.trap() else try b.ret(if (outer.result == .void) null else try @import("../code/floats.zig").bits(&b, value, outer.result));
     return b.finish();
+}
+
+fn joins(x: ssa.IrType, y: ssa.IrType, narrow: bool) bool {
+    return x == y or narrow and (x == .u32 and y == .u64 or x == .u64 and y == .u32);
 }
 
 fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.calls.Options) !ssa.Signature {

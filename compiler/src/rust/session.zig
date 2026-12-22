@@ -36,6 +36,10 @@ fn ask(s: *Session, lanes: u32) !Database {
         if (s.common) |c| {
             g.insert(&c.of.words, &c.own);
         }
+        // Host crates in a plan for such a target are only checked here: another plan makes their code.
+        for (s.crates.items) |c| for (c.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_pointer_width") and std.mem.eql(u8, v.value, "32")) {
+            g.word = 4;
+        };
         s.global = g;
     }
     var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);

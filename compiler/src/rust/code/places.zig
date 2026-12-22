@@ -31,6 +31,28 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
     };
 }
 
+/// Address arithmetic runs in 64 bits. A narrower address has zeros above it.
+pub fn address(c: *C, v: V) !V {
+    return if (c.ts.word() == 8) v else c.b.bitAnd(v, try c.b.constU64(0xffff_ffff));
+}
+/// How many bytes each half of a pair has: a whole word of a wide number, or one of a wide pointer.
+fn half(ts: ty.Types, t: ty.Ty) u8 {
+    return if (lower.wide(ts, t)) 8 else ts.word();
+}
+pub fn loadPair(c: *C, t: ty.Ty, base: V) !@import("wide.zig").Pair {
+    const n = half(c.ts, t);
+    return .{ .lo = try (Home{ .base = base, .size = n }).load(c.b), .hi = try (Home{ .base = base, .size = n, .offset = n }).load(c.b) };
+}
+pub fn storePair(c: *C, t: ty.Ty, base: V, pair: @import("wide.zig").Pair) !void {
+    const n = half(c.ts, t);
+    try (Home{ .base = base, .size = n }).store(c.b, pair.lo);
+    try (Home{ .base = base, .size = n, .offset = n }).store(c.b, pair.hi);
+}
+/// The address that memory holds at `base`.
+fn follow(c: *C, base: V, offset: u32) !V {
+    return (Home{ .base = base, .size = c.ts.word(), .offset = offset }).load(c.b);
+}
+
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
     if (ts.tag(t) == .fn_ptr) return;
     _ = try pointee(ts, t);
@@ -43,7 +65,7 @@ pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void 
 pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
     if (pointer(ts, t)) {
         try thinWith(ts, t, table);
-        return 8;
+        return ts.word();
     }
     if (floats.kind(t)) |f| return f.byteWidth();
     const int = try lower.Integer.of(ts, t);
@@ -226,7 +248,7 @@ pub const Slot = struct {
 
         pub fn length(l: Length, c: *C) !V {
             if (l.trim) |sub| if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
-            const len = if (l.beside) |ptr| try c.b.load64(ptr, 8) else try c.read(l.word);
+            const len = if (l.beside) |ptr| try follow(c, ptr, c.ts.word()) else try c.read(l.word);
             return if (l.trim) |sub| c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to)) else len;
         }
     };
@@ -267,7 +289,7 @@ pub const Slot = struct {
             },
             .deref => {
                 len = .{ .beside = ptr };
-                ptr = try c.b.load64(ptr, 0);
+                ptr = try follow(c, ptr, 0);
                 t = try pointee(c.ts, t);
             },
             .downcast => |index| variant = index,
@@ -300,22 +322,19 @@ pub const Slot = struct {
             return c.b.constU64((try values.layoutOf(c.ts, c.records, t)).alignment);
         }
         var ptr = try c.read(s.id);
-        for (1..depth) |_| ptr = try c.b.load64(ptr, 0);
+        for (1..depth) |_| ptr = try follow(c, ptr, 0);
         return ptr;
     }
     pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
         if (!s.projected()) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
-        const base = try s.address(c);
-        return .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) };
+        return loadPair(c, s.t, try s.address(c));
     }
     pub fn writePair(s: Slot, c: *C, pair: @import("wide.zig").Pair) !void {
         if (!s.projected()) {
             try c.write(s.id, pair.lo);
             return c.write(s.id + 1, pair.hi);
         }
-        const base = try s.address(c);
-        try c.b.store64(base, pair.lo, 0);
-        return c.b.store64(base, pair.hi, 8);
+        return storePair(c, s.t, try s.address(c), pair);
     }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
@@ -379,9 +398,10 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = try c.b.stackAlloc(1, 1);
     } else if (lower.wide(c.ts, t) or slices.fat(c.ts, c.records, t)) {
-        const base = try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
-        homes[id] = .{ .base = base, .size = 8 };
-        homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
+        const n = half(c.ts, t);
+        const base = try c.b.stackAlloc(2 * @as(u32, n), if (n == 8 and !lower.wide(c.ts, t)) 8 else 2 * @as(u32, n));
+        homes[id] = .{ .base = base, .size = n };
+        homes[id + 1] = .{ .base = base, .size = n, .offset = n };
     } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
@@ -439,8 +459,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
-                if (lower.wide(c.ts, src)) break :blk (try c.pair(x.value)).lo;
-                break :blk try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
+                if (lower.wide(c.ts, src)) break :blk try address(c, (try c.pair(x.value)).lo);
+                break :blk try address(c, try (try c.integer(x.value)).extend(c.b, try c.operand(x.value)));
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
             if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try slices.pair(c, x.value)).lo;

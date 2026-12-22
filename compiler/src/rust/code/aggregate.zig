@@ -28,9 +28,11 @@ const Shape = struct {
     natural: u32 = 0,
     /// A packed field lies where its type may not.
     skewed: bool = false,
+    count: u32 = 0,
 
     fn leaf(s: *Shape, at: u64, size: u64, alignment: u64, float: ?ssa.IrType) void {
         s.natural = @max(s.natural, @as(u32, @intCast(alignment)));
+        s.count += 1;
         if (at % alignment != 0) {
             s.skewed = true;
             return;
@@ -87,6 +89,12 @@ pub fn registers(row: *const convention.Convention, ts: ty.Types, table: Table, 
     try s.walk(t, 0);
     const words: u3 = @intCast((info.size + 7) / 8);
     switch (row.records) {
+        .scalar => {
+            if (s.count != 1 or s.skewed or info.size > 8 or !std.math.isPowerOfTwo(info.size)) return none;
+            if (s.float) |float| return if (float.byteWidth() == info.size) .one(float) else none;
+            // Padding beside the scalar makes a record of it.
+            return if (s.natural == info.size) .one(if (info.size == 8) .u64 else .u32) else none;
+        },
         .integer => return if (std.math.isPowerOfTwo(info.size) and info.size <= 8) .one(.u64) else none,
         .homogeneous => {
             if (s.float) |float| if (float != .void and !s.skewed) {

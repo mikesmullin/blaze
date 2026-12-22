@@ -20,6 +20,8 @@ const confined = @import("confined.zig");
 const archives = @import("archives.zig");
 const executable = @import("../codegen/executable.zig");
 const Target = executable.Target;
+const wasm = @import("../codegen/wasm.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const Io = std.Io;
@@ -269,7 +271,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
     if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
-        if (u.target.kind != .bin or u.harness) continue;
+        const module = target == .wasm32 and u.target.kind == .lib and u.target.dynamic and !u.host and std.mem.eql(u8, u.package.dir, l.dir);
+        if ((u.target.kind != .bin and !module) or u.harness) continue;
         if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
         try bins.append(a, i);
     }
@@ -306,7 +309,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         }
         const held = try a.alloc(S, made_here.len);
         for (held, made_here) |*to, x| to.* = x.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, held, workers, w, &stopped) orelse {
+        const shape: Shape = if (l.package.plan.units[i].target.kind == .lib) .library else .program;
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, shape, held, workers, w, &stopped) orelse {
             status = 2;
             continue;
         };
@@ -318,7 +322,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
             try Io.Dir.cwd().createDirPath(io, dir);
             // The package's own scripts and macros do not depend on what is in there.
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
-            break :blk try std.fs.path.join(a, &.{ dir, name });
+            break :blk try std.fs.path.join(a, &.{ dir, if (target == .wasm32) try std.mem.concat(a, u8, &.{ name, ".wasm" }) else name });
         };
         var inside: ?executable.Libraries = null;
         if (libraries) |x| {
@@ -361,39 +365,63 @@ pub fn userHome() !S {
     return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
+pub const Shape = enum { program, library };
 pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// `held` names the static libraries that the image will hold. The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, held: []const S, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, shape: Shape, held: []const S, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
         return null;
     }
     const start = now();
-    var product: mono.Product = .{ .target = target.convention() };
+    var product: mono.Product = .{ .target = target.convention(), .library = shape == .library };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
-        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
+        try missing(a, target, db, root, shape, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
-    if (try mono.unlinked(product.module.extern_syms.items, held)) |import| {
+    // A module names what its host has to give it.
+    if (target != .wasm32) if (try mono.unlinked(product.module.extern_syms.items, held)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
-    }
+    };
     const lowered = now();
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     var q = db.worker(a, 0);
+    var image = if (target == .wasm32) try hosted(a, &q, &product, root, shape, w) orelse return null else try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    if (shape == .program and target == .wasm32) product.entry = ssa.NONE;
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
+/// Null after naming the function that no module can hold.
+fn hosted(a: A, q: *session.Database.Worker, product: *mono.Product, root: *const names.Crate, shape: Shape, w: *Io.Writer) !?executable.Image {
+    var exports: std.ArrayList(wasm.Export) = .empty;
+    for (product.exports) |x| try exports.append(a, .{ .name = x.name, .function = x.function });
+    if (shape == .program) try exports.append(a, .{ .name = "main", .function = product.entry });
+    var fault: wasm.Fault = .{};
+    // The caller returns the product, and the image reads its module when it is written.
+    const kept = try a.create(ssa.Module);
+    kept.* = product.module;
+    return .{ .wasm32 = wasm.compile(a, kept, exports.items, &fault) catch |err| {
+        try w.print("not built: `{s}`: {t}", .{ root.options.name, err });
+        if (fault.symbol) |name| try w.print(" of {s}", .{name});
+        if (fault.function) |id| if (id < product.owners.len and product.owners[id].crate < q.db.crates.len) {
+            try w.writeAll(" in ");
+            try path(w, q, product.owners[id]);
+        };
+        try w.writeByte('\n');
+        return null;
+    } };
+}
+
 /// One line for each cause, the one that stops most functions first.
-fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
-    var product: mono.Product = .{ .target = target.convention() };
+fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, shape: Shape, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
+    var product: mono.Product = .{ .target = target.convention(), .library = shape == .library };
     var coverage: mono.Coverage = .{ .root = root.options.id };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
@@ -744,6 +772,56 @@ test "rust.check a program that uses std runs" {
     }
 }
 
+test "rust.check a cdylib becomes a module that a WebAssembly host runs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As in the test above.
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = named orelse try session.pinned(a);
+    try Io.Dir.cwd().access(t.io, source, .{});
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"on-web\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#[link(wasm_import_module = "page")] unsafe extern "C" { fn told(x: u32, y: f64) -> u64; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn tell(x: u32) -> u64 { unsafe { told(x, 0.5) } }
+        \\#[unsafe(link_section = "notes")] pub static NOTE: [u8; 4] = *b"note";
+        \\fn all(say: &dyn Fn(&str) -> String, words: &[&str]) -> String { words.iter().map(|w| say(w)).collect() }
+        \\#[unsafe(no_mangle)] pub extern "C" fn run(n: i32) -> i32 {
+        \\    let mut seen = std::collections::HashMap::new();
+        \\    for i in 0..n { *seen.entry(i % 7).or_insert(0i64) += i as i64 * i as i64; }
+        \\    let text = all(&{ let end = "!".to_string(); move |w| format!("{w}{end}{:.2}", (n as f64).sqrt()) }, &["a", "bc"]);
+        \\    assert_eq!(size_of::<usize>(), 4);
+        \\    seen.values().sum::<i64>() as i32 + text.len() as i32 + (n as u128 * 1_000_000_007 % 97) as i32
+        \\}
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = Target.wasm32.triple() }, null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    const file = try std.fs.path.join(a, &.{ dir, "it.wasm" });
+    const made = try make(a, t.io, dir, &lib, .{ .dir = dir, .output = file, .target = .wasm32 }, lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    @import("../rust/flow/drops/audit.zig").allow(.states);
+    const bytes = try tmp.dir.readFileAlloc(t.io, "it.wasm", a, .unlimited);
+    try t.expectStringStartsWith(bytes, "\x00asm\x01\x00\x00\x00");
+    // What the page has to give, and a section for its tools.
+    for ([_]S{ "\x04page\x04told\x00", "\x03run\x00", "\x04tell\x00", "\x05notesnote" }) |part| try t.expect(std.mem.find(u8, bytes, part) != null);
+    const got = std.process.run(a, t.io, .{ .argv = &.{ "wasmtime", "run", "-W", "unknown-imports-trap=y", "--invoke", "run", file, "100" } }) catch |err| {
+        std.debug.print("not tested: the module does not run: wasmtime: {t}\n", .{err});
+        return;
+    };
+    // The sum of the squares, `a!10.00bc!10.00`, and a remainder.
+    try t.expectEqualStrings(std.fmt.comptimePrint("{d}\n", .{328350 + 15 + 100 * 1_000_000_007 % 97}), got.stdout);
+}
+
 test "rust.session a program that needs a system library that is not here is refused by its name" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -789,7 +867,7 @@ test "rust.session a program that needs a system library that is not here is ref
     }
     var out = Io.Writer.Allocating.init(a);
     // It stops before the machine code, which `run` and scripts need as well.
-    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, &.{}, null, &out.writer, null));
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, .program, &.{}, null, &out.writer, null));
     try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));

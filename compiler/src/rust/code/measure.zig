@@ -110,13 +110,13 @@ const Evaluated = struct {
     fn header(m: Evaluated, fact: Fact) !u64 {
         const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
             const held = m.held orelse return error.InvalidVtable;
-            break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, 8), held.by(8));
+            break :vtable try m.frame.mem.readPointer(try m.frame.mem.beside(held.address), held.by(8));
         })).table.info;
         return if (fact == .size) info.size else info.alignment;
     }
     fn times(m: Evaluated, n: u64) !u64 {
         const held = m.held orelse return error.InvalidSlice;
-        return std.math.mul(u64, @intCast(try m.frame.mem.read(try m.frame.mem.offset(held.address, 8), 8, held.by(8))), n);
+        return std.math.mul(u64, try m.frame.mem.readWord(try m.frame.mem.beside(held.address), held.by(8)), n);
     }
     fn add(_: Evaluated, x: u64, y: u64) !u64 {
         return std.math.add(u64, x, y);

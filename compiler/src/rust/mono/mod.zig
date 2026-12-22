@@ -57,6 +57,9 @@ pub const intrinsic_fixture = @embedFile("intrinsics.rs");
 /// Explicit roots occupy the first function ids, in request order.
 pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 
+/// A function that keeps its name outside the image.
+pub const Export = struct { name: S, function: ssa.FnId };
+
 pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
@@ -64,6 +67,9 @@ pub const Product = struct {
     compare: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
     target: ?ssa.convention.Target = ssa.convention.host,
+    /// The root is no program: whoever loads the image calls what the crates export.
+    library: bool = false,
+    exports: []const Export = &.{},
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
@@ -280,6 +286,7 @@ pub const Queue = struct {
         const queue = try a.create(Queue);
         const out = try a.create(Product);
         out.* = .{};
+        out.module.word = q.types.global.word;
         const local = try a.create(tys.Types.Local);
         try local.init(a);
         const arena = try a.create(std.heap.ArenaAllocator);
@@ -479,7 +486,8 @@ pub const Queue = struct {
     /// The static is not the symbol but a word that holds its address, or zero where no library has it.
     fn weakStatic(self: *Queue, d: Def, owner: Def, depth: u32) !void {
         const shape = try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args));
-        if (shape.size != 8) return error.GapLinkage;
+        const word = self.ts.word();
+        if (shape.size != word) return error.GapLinkage;
         const target = if (try self.dispatch.static(self, d)) |own| blk: {
             try self.bind(own, depth + 1);
             break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
@@ -488,7 +496,7 @@ pub const Queue = struct {
             const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
-        const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
+        const value = try self.pool.holding(@as([8]u8, @splat(0))[0..word], word, &.{.{ .offset = 0, .target = target }});
         return self.pool.static(d, value, .none);
     }
 
@@ -1479,6 +1487,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
+    out.module.word = queue.ts.word();
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
@@ -1512,6 +1521,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         return;
     }
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
+    if (out.library) return library(&queue, root, workers, measurement);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -1566,7 +1576,9 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
     try queue.finish(workers);
     if (wrap or queue.sections.starts.len != 0) {
-        var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
+        // There a C int is all that a number can be.
+        const int: ssa.IrType = if (queue.ts.word() == 4) .u32 else .u64;
+        var b = try ssa.SsaBuilder.init(a, "", &.{ int, int }, int);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const shift = try b.constU64(32);
@@ -1583,6 +1595,60 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         try b.ret(try b.call(0, .u64, &.{ try b.fnPtr(1), argc, try b.param(1), try b.constU64(0) }));
         out.entry = try out.module.addFunction(a, try b.finish());
     }
+}
+
+/// The crates of the library itself. What they export only joins them to each other.
+const sysroot = std.StaticStringMap(void).initComptime(.{ .{"core"}, .{"alloc"}, .{"std"}, .{"compiler_builtins"}, .{"panic_abort"}, .{"panic_unwind"}, .{"unwind"} });
+
+/// Everything that a crate exports, as rustc keeps it for a `cdylib`.
+fn library(queue: *Queue, root: *const names.Crate, workers: ?*work.WorkPool, measurement: ?Measurement) !void {
+    const q = queue.q;
+    const out = queue.out;
+    const a = queue.a;
+    var found: std.ArrayList(struct { name: ids.Symbol, def: Def }) = .empty;
+    var seen: IdMap(ids.Symbol, void) = .empty;
+    for (q.db.crates) |crate| {
+        if (sysroot.has(crate.options.name)) continue;
+        for (crate.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
+            const d = try Def.init(crate.options.id, @intCast(i));
+            const name = adapters.exported(q, d) orelse continue;
+            if (kind == .static) {
+                if (q.node(d) != .item_static or q.node(d).item_static.value == .none) continue;
+                if (crate == root) {
+                    out.at = d;
+                    return error.GapStaticExport;
+                }
+                continue;
+            }
+            if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none or has(q, d, "rustc_std_internal_symbol")) continue;
+            out.at = d;
+            if ((try q.generics(d)).count() != 0) return error.GapGenericExport;
+            if ((try seen.getOrPut(a, name)).found_existing) {
+                if (adapters.linkage(q, d) == .weak) continue;
+                return error.DuplicateInternalSymbol;
+            }
+            queue.seed(d) catch |err| if (measurement) |m| try m.coverage.failed(queue, d, err) else return err;
+            try found.append(a, .{ .name = name, .def = d });
+        }
+    }
+    if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
+    try queue.finish(workers);
+    const exports = try a.alloc(Export, found.items.len);
+    for (exports, found.items) |*to, x| {
+        const instance = queue.ids.get(try queue.ts.make(.{ .fn_def = .{ .def = x.def, .args = T.no_args } })) orelse return error.GapInstance;
+        to.* = .{ .name = q.text(x.name), .function = try instance.pointer() };
+    }
+    out.exports = exports;
+    out.entry = ssa.NONE;
+    if (queue.sections.starts.len == 0) return;
+    var b = try ssa.SsaBuilder.init(a, "", &.{}, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const none = try b.constU64(0);
+    try queue.sections.enter(queue, &b, none, none);
+    try b.ret(null);
+    out.entry = try out.module.addFunction(a, try b.finish());
 }
 
 test {

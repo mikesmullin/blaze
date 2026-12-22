@@ -53,7 +53,8 @@ fn kindOf(ts: ty.Types, t: T) Kind {
 /// The one operation native code runs for this call, or null to use the lanes.
 pub fn native(queue: anytype, op: Op, key: T) !?Native {
     // The evaluator reads the lanes. Memory is read and written lane by lane everywhere.
-    if (queue.program != null or op == .memory) return null;
+    // A wasm module cannot count on vectors.
+    if (queue.program != null or op == .memory or queue.out.target == .wasm32) return null;
     const ts = queue.ts;
     const generics = ts.items(ts.get(key).fn_def.args);
     if (generics.len == 0) return error.InvalidIntrinsic;
@@ -118,7 +119,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
 fn fused(target: ?Target) bool {
     return switch (target orelse return false) {
         .apple_arm64, .aapcs64 => true,
-        .sysv, .win64 => false,
+        .sysv, .win64, .wasm32 => false,
     };
 }
 

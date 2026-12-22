@@ -339,6 +339,17 @@ fn array(ts: ty.Types, elem: T, n: u32) !T {
     return ts.make(.{ .array = .{ .elem = elem, .len = len } });
 }
 
+/// Whether the value of a block is a closure that its end writes.
+fn closes(b: anytype, e: E) bool {
+    var at = e;
+    while (true) at = switch (b.exprs[@backingInt(at)]) {
+        .block => |x| if (x.labelled) return false else x.tail.unwrap() orelse return false,
+        .use_temp => |child| child,
+        .closure => return true,
+        else => return false,
+    };
+}
+
 pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
     const hint = if (expected) |v| c.ts.get(c.table.shallow(v)) else null;
     switch (c.b.exprs[@backingInt(e)]) {
@@ -418,6 +429,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                     .dynamic, .infer, .fn_ptr => return reference(c.ts, try c.hinted(x.value, target), x.mutability),
                     else => {},
                 }
+            }
+            // `&{ let s = s.clone(); move |v| ... }` for a `&dyn Fn(A)`: the block hands on what it is told.
+            if (child == .block and !x.raw and hint != null and hint.? == .ref and closes(c.b, x.value)) {
+                const target = c.table.shallow(hint.?.ref.ty);
+                if (c.ts.tag(target) == .dynamic) return reference(c.ts, try c.hinted(x.value, target), x.mutability);
             }
             const expected_array: ?T = if ((child == .array or child == .repeat) and hint != null and !x.raw) switch (hint.?) {
                 inline .ref, .ptr => |r| if (element(c.ts.get(c.table.shallow(r.ty)))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
