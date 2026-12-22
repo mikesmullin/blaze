@@ -69,6 +69,17 @@ Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run run
 function. `blaze mono` runs every step on one file without std. `test`, `repl`, `eval`, `mcp` and
 `climb` are refused by name until the new front end can serve them.
 
+On a fresh Linux machine on x86-64, with zig 0.17.1, cargo and Python 3.12:
+
+```sh
+python3 compiler/tools/linux_setup.py DIR   # the library, musl's archives, ~/.local/zig and the crates of DIR
+(cd compiler && zig build user)             # zig-out/bin/blaze-user, with the tools that confine scripts
+compiler/zig-out/bin/blaze-user build DIR --target x86_64-unknown-linux-musl
+```
+
+Run the first line again when the `Cargo.lock` changes: blaze itself downloads nothing. The confinement needs Landlock and
+user namespaces, and the script warns when the machine refuses them.
+
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
 `layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
 

@@ -95,6 +95,7 @@ fn buildBlaze(b: *std.Build) void {
         const tools = b.step("host-tools", "Install what confines build scripts and macros, beside blaze");
         for ([_]*std.Build.Step.Compile{ worker, shim, macros }) |tool| {
             const put = b.addInstallArtifact(tool, .{ .dest_dir = .{ .override = .bin } });
+            b.getInstallStep().dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }

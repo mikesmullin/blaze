@@ -64,7 +64,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
-    errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n{s}", .{ name, if (builtin.os.tag == .linux) "compiler/tools/linux_setup.py DIR fetches the crates of a package\n" else "" }) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -259,6 +259,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     const l = load(a, io, lib, o.dir, target, workers, w, false) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
+        if (builtin.os.tag == .linux and err == error.FileNotFound) for ([_]S{ try session.pinned(a), try std.fs.path.join(a, &.{ try userHome(), ".blaze", "corpus", "index" }) }) |needed| {
+            Io.Dir.cwd().access(io, needed, .{}) catch try w.print("{s} is missing: compiler/tools/linux_setup.py DIR makes it\n", .{needed});
+        };
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
