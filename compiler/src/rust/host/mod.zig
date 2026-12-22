@@ -118,8 +118,9 @@ pub const Runner = struct {
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
         }
+        if (self.program == null and builtin.os.tag == .linux) return error.UnsupportedHostLibrary;
         if (self.program) |program| {
-            if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
+            if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
             if (program.library) |path| {
                 self.diagnostic = path;
@@ -144,7 +145,7 @@ pub const Runner = struct {
         }
         for (env) |v| {
             if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
-            if (self.program != null and std.mem.startsWith(u8, v.name, "DYLD_")) return error.InvalidScriptVariable;
+            if (self.program != null and std.mem.startsWith(u8, v.name, if (builtin.os.tag == .macos) "DYLD_" else "LD_")) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
         var clean = std.process.Environ.Map.init(a);

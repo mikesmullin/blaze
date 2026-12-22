@@ -146,7 +146,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             var hits: usize = 0;
             const made = try @import("../rust/mono/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
             const file = try std.fs.path.join(mem, &.{ root, "program" });
-            try made.write(mem, t.io, file, product.entry, "program");
+            try made.write(mem, t.io, file, product.entry, "program", null);
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
             out.bodies = l.db.?.memo.bodies.load(.monotonic);
             out.instances = mono.record.Store.fresh(l.db.?);

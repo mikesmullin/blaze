@@ -4,8 +4,17 @@ const std = @import("std");
 const batch = @import("rust/host/batch.zig");
 const Entry = extern struct { client: @FieldType(batch.Registration, "entry"), attribute: u8 };
 
-/// `blaze_macro_serve` in macro_parents.c, which programs look up, passes its arguments on.
-export fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize, refused: batch.Refused) callconv(.c) c_int {
+// `blaze_macro_serve` in macro_parents.c, which programs look up, passes its arguments on. On Linux a file that a
+// macro may not read does not exist for it, so nothing is refused there, and programs find this under that name.
+comptime {
+    if (@import("builtin").os.tag == .linux) @export(&direct, .{ .name = "blaze_macro_serve" }) else @export(&blaze_macro_answer, .{ .name = "blaze_macro_answer" });
+}
+
+fn direct(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize) callconv(.c) c_int {
+    return blaze_macro_answer(entries, count, packet, len, null);
+}
+
+fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize, refused: ?batch.Refused) callconv(.c) c_int {
     serve(entries[0..count], packet[0..len], refused) catch |err| {
         std.debug.print("macro {s}\n", .{@errorName(err)});
         return 1;
@@ -13,7 +22,7 @@ export fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]c
     return 0;
 }
 
-fn serve(entries: []const Entry, packet: []const u8, refused: batch.Refused) !void {
+fn serve(entries: []const Entry, packet: []const u8, refused: ?batch.Refused) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();

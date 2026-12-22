@@ -85,6 +85,20 @@ fn buildBlaze(b: *std.Build) void {
         user_step.dependOn(&loaded.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
+    if (target.result.os.tag == .linux) {
+        // The worker and the shim run where no library of the machine is.
+        const alone = b.resolveTargetQuery(.{ .cpu_arch = target.result.cpu.arch, .os_tag = .linux, .abi = .musl });
+        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = alone, .optimize = .safe, .link_libc = true, .strip = true }) });
+        worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/linux.c") });
+        const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = alone, .optimize = .safe, .link_libc = true, .strip = true }) });
+        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
+        const tools = b.step("host-tools", "Install what confines build scripts and macros, beside blaze");
+        for ([_]*std.Build.Step.Compile{ worker, shim, macros }) |tool| {
+            const put = b.addInstallArtifact(tool, .{ .dest_dir = .{ .override = .bin } });
+            tools.dependOn(&put.step);
+            user_step.dependOn(&put.step);
+        }
+    }
 
     try_.addPassthruArgs();
 

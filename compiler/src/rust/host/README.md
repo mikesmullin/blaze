@@ -18,7 +18,7 @@ environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
 
 `Image.program` marks an image that is an executable with `main` instead of a
-library. macOS only. The worker applies the same profile, then replaces itself
+library. macOS and Linux. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
 our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
 script process, not its children. A child that leaves the process group can outlive the script, still
@@ -45,6 +45,15 @@ compilation, using earlier units' keys and the digest
 of any completed script output. The executor rechecks package contents
 and the transitive dependency keys before accepting that image. An edit
 requires recompilation even when the old binary is still present.
+
+On Linux `linux.c` is the worker, for programs only: `UnsupportedHostLibrary` refuses a library. The guest has its own
+user, mount, network, process and IPC namespaces, a root with nothing but the granted paths, Landlock and a list of
+allowed system calls. The machine must allow unprivileged user namespaces. The guest is process 2 there and ends with
+its namespace, so none outlives the script. `zig build host-tools` puts the worker, the shim and the macro library
+beside blaze. There is no automated attack test on Linux yet: the fixtures here are for a Mac.
+
+A macro call that names a path outside its package but inside the workspace, as `include_dir!("$CARGO_MANIFEST_DIR/../web")`
+does, is granted that path alone.
 
 `Runner.expand` writes a bounded request packet into a fresh scratch directory and the worker answers
 on stdout. `batch.Reading` checks every record against the spans that were sent. The worker entry

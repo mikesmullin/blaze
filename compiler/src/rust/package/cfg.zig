@@ -268,11 +268,11 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_has_reliable_f128_math",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ unwinds ++ native ++ intel ++ linux ++ [_]S{
         "target_env=\"gnu\"",
         "target_has_reliable_f128_math",
     }) },
-    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ aborts ++ native ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ unwinds ++ native ++ intel ++ linux ++ [_]S{
         "target_env=\"musl\"",
         "target_feature=\"crt-static\"",
     }) },
@@ -322,7 +322,7 @@ test "rust.package every unit cfg round trips through target selection" {
     var buf: [160]u8 = undefined;
     for (platforms) |platform| {
         const cfg = try flags(platform.triple, .target);
-        try std.testing.expectEqual(if (std.mem.eql(u8, platform.triple, "aarch64-apple-darwin")) Panic.unwind else .abort, try panic(platform.triple, .target));
+        try std.testing.expectEqual(if (std.mem.eql(u8, platform.triple, "aarch64-apple-darwin") or std.mem.startsWith(u8, platform.triple, "x86_64-unknown-linux-")) Panic.unwind else .abort, try panic(platform.triple, .target));
         try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {

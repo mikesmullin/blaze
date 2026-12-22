@@ -242,7 +242,9 @@ pub const Broker = struct {
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = std.process.Environ.Map.init(a);
-        return std.process.run(a, b.io, .{ .argv = args.items, .environ_map = &clean, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(8 << 20) });
+        // The driver has many threads, and that would fork it.
+        const launch = if (@import("builtin").os.tag == .linux) @import("spawn.zig").run else std.process.run;
+        return launch(a, b.io, .{ .argv = args.items, .environ_map = &clean, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(8 << 20) });
     }
 
     fn granted(b: *Broker, a: A, path: S) !bool {

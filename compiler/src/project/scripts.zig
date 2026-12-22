@@ -16,6 +16,8 @@ const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
 const Options = @import("../rust/package/mod.zig").Options;
+/// Programs of this machine: scripts, macros and what they link.
+const here: Options = .{ .host = @import("commands.zig").checked.triple(), .target = @import("commands.zig").checked.triple() };
 const now = @import("../accel/platform.zig").now;
 const processor = @import("../accel/platform.zig").processor;
 const Unit = @import("../rust/package/mod.zig").Unit;
@@ -44,8 +46,8 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]const bool {
 /// The tools beside this program, or those that `published` uses. Null when neither has them.
 fn tools(a: A, io: Io, home: S, published: ?host.images.Store) !?host.images.Parts {
     const parts = try host.images.Parts.beside(a, io, home);
-    for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
-        if (!try files.hasFile(io, file)) break;
+    for ([_]?S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
+        if (!try files.hasFile(io, file orelse continue)) break;
     } else return parts;
     return .installed(a, published orelse return null);
 }
@@ -57,6 +59,8 @@ const Making = struct {
     w: *Io.Writer,
     workers: *pool.WorkPool,
     home: S,
+    /// What the package is built for. A script asks `rustc` about it.
+    target: S = here.target,
     /// This machine's, with the outputs of its own scripts. Loaded when it is asked for and not there.
     library: ?*const library.Library = null,
     /// `library`, when this loaded it. Who made this writes what was learned.
@@ -233,7 +237,7 @@ pub const Command = struct {
             defer making.cache.store.?.close(making.io);
             live.library = making.library orelse blk: {
                 const lib = try making.a.create(library.Library);
-                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{}, making.workers);
+                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, here, making.workers);
                 making.library = lib;
                 making.loaded = lib;
                 break :blk lib;
@@ -241,6 +245,7 @@ pub const Command = struct {
             if (mine) making.cache.reruns = try self.own.?.reruns(a, self.published.store, base);
             defer if (making.cache.reruns) |r| r.dir.close(r.io);
             live.probes = true;
+            try live.prepare(making.target);
             // Trees that the first look hashed.
             making.cache.hashes = self.published.cache.hashes;
             found = try live.replay(a, plan.units, plan.needed, called);
@@ -250,7 +255,7 @@ pub const Command = struct {
         }
         plan.scripts = found.outputs;
         plan.why = why;
-        plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why);
+        plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why, if (plan.printed) |p| p.dir else null);
         try known.keep();
     }
 
@@ -367,12 +372,12 @@ pub const Live = struct {
     pub fn probed(context: *anyopaque, target: S) !?*const library.Library {
         const l: *Live = @ptrCast(@alignCast(context));
         if (!l.probes) return null;
-        if (std.mem.eql(u8, target, (Options{}).target)) {
-            if (l.library == null) l.library = try l.load(.{}, l.outputs);
+        if (std.mem.eql(u8, target, here.target)) {
+            if (l.library == null) l.library = try l.load(here, l.outputs);
             return l.library;
         }
         const other = l.others.getPtr(target) orelse return error.UnsupportedProbeTarget;
-        if (other.library == null) other.library = try l.load(.{ .target = target }, other.outputs);
+        if (other.library == null) other.library = try l.load(.{ .host = here.host, .target = target }, other.outputs);
         return other.library;
     }
 
@@ -413,7 +418,7 @@ pub const Live = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        if (l.library == null) l.library = try l.load(.{}, l.outputs);
+        if (l.library == null) l.library = try l.load(here, l.outputs);
         const start = now();
         const used = processor(.own) orelse 0;
         defer {
@@ -422,7 +427,7 @@ pub const Live = struct {
         }
         const dir = path.dirname(try store.program(a, id, .older)).?;
         try Io.Dir.cwd().createDirPath(l.io, dir);
-        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{});
+        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, null);
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
         // The compiler reads real paths.
@@ -541,7 +546,7 @@ pub const Live = struct {
 
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
-        l.outputs = try l.libraryScriptsFor(.{});
+        l.outputs = try l.libraryScriptsFor(here);
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
@@ -550,9 +555,9 @@ pub const Live = struct {
     /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
     /// this machine all the same.
     pub fn prepare(l: *Live, target: S) !void {
-        if (std.mem.eql(u8, target, (Options{}).target) or l.others.contains(target)) return;
+        if (std.mem.eql(u8, target, here.target) or l.others.contains(target)) return;
         const name = try l.keep.dupe(u8, target);
-        const outputs = try l.libraryScriptsFor(.{ .target = name });
+        const outputs = try l.libraryScriptsFor(.{ .host = here.host, .target = name });
         try l.others.put(l.keep, name, .{ .outputs = outputs });
     }
 

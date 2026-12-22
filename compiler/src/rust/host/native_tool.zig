@@ -7,7 +7,11 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 /// Names that the shim is installed under besides `rustc`. Clang is what answers to all of them.
-pub const names = [_]S{ "cc", "c++", "clang", "clang++", "gcc", "g++", "ar", "ranlib" };
+pub const names = plain ++ if (@import("builtin").os.tag == .linux) crossing else [_]S{};
+const plain = [_]S{ "cc", "c++", "clang", "clang++", "gcc", "g++", "ar", "ranlib" };
+/// A script that builds for musl on glibc looks for the compiler of that name. The target is the script's in any case.
+const crossing = [_]S{ crossed ++ "gcc", crossed ++ "g++", crossed ++ "ar", crossed ++ "ranlib" };
+const crossed = "x86_64-linux-musl-";
 
 /// One command as the shim wrote it down. The script can write anything here.
 /// `files` are those that a `rustc` command names.
@@ -27,8 +31,9 @@ pub const Refused = error{ OutOfMemory, UnknownNativeTool, UnsupportedNativeFlag
 /// What follows `zig`. `why` names the argument of a refusal.
 pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
     why.* = r.program;
-    const index = for (names, 0..) |name, i| {
-        if (std.mem.eql(u8, name, r.program)) break i;
+    const short = if (std.mem.startsWith(u8, r.program, crossed)) r.program[crossed.len..] else r.program;
+    const index = for (plain, 0..) |name, i| {
+        if (std.mem.eql(u8, name, short)) break i;
     } else return error.UnknownNativeTool;
     for (r.args) |arg| {
         why.* = arg;
@@ -38,7 +43,7 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
     return switch (index) {
         0, 2, 4 => compiler(a, "cc", call, r, why),
         1, 3, 5 => compiler(a, "c++", call, r, why),
-        6, 7 => archiver(a, names[index], call, r, why),
+        6, 7 => archiver(a, plain[index], call, r, why),
         else => unreachable,
     };
 }
@@ -144,7 +149,15 @@ fn zigTarget(a: A, triple: S, version: S) Refused!S {
     var parts = std.mem.splitScalar(u8, triple, '-');
     const arch = parts.first();
     const cpu: S = if (equals(arch, &.{ "aarch64", "arm64" })) "aarch64" else if (std.mem.eql(u8, arch, "x86_64")) "x86_64" else return error.UnsupportedNativeTarget;
-    if (!std.mem.eql(u8, parts.next() orelse "", "apple")) return error.UnsupportedNativeTarget;
+    const vendor = parts.next() orelse "";
+    if (std.mem.eql(u8, vendor, "unknown") or std.mem.eql(u8, vendor, "linux")) {
+        // `x86_64-unknown-linux-musl`, and gcc's `x86_64-linux-musl`.
+        if (vendor[0] == 'u' and !std.mem.eql(u8, parts.next() orelse "", "linux")) return error.UnsupportedNativeTarget;
+        const abi = parts.next() orelse return error.UnsupportedNativeTarget;
+        if (!equals(abi, &.{ "gnu", "musl" }) or parts.next() != null or version.len != 0) return error.UnsupportedNativeTarget;
+        return std.mem.concat(a, u8, &.{ cpu, "-linux-", abi });
+    }
+    if (!std.mem.eql(u8, vendor, "apple")) return error.UnsupportedNativeTarget;
     const os = parts.next() orelse "";
     const prefix = starts(os, &.{ "darwin", "macosx", "macos" }) orelse return error.UnsupportedNativeTarget;
     if (parts.next() != null) return error.UnsupportedNativeTarget;
@@ -169,8 +182,11 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
         .{ "cc", "-static -xobjective-c -fobjc-exceptions -c a.m", "cc -target aarch64-macos " ++ head ++ " -static -xobjective-c -fobjc-exceptions -c a.m" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
+        .{ "cc", "--target=x86_64-unknown-linux-musl -m64 -c a.c", "cc -target x86_64-linux-musl " ++ head ++ " -m64 -c a.c" },
+        .{ "cc", "--target=aarch64-linux-gnu -c a.c", "cc -target aarch64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
+        .{ "x86_64-linux-musl-ar", "cq /o/liba.a /o/a.o", "ar cq /o/liba.a /o/a.o" },
     };
     var why: S = "";
     for (good) |case| {
@@ -187,6 +203,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "ar", "x /o/liba.a", error.UnsupportedNativeFlag },
         .{ "cc", "--target=wasm32-unknown-unknown -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "--target=x86_64-unknown-linux-gnux32 -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));

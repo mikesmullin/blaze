@@ -279,7 +279,7 @@ pub const Pool = struct {
                 if (pool.image(p.target).function) |function| {
                     if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
                     const instance = instances.get(function) orelse return error.GapInstance;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .function = try instance.pointer() } });
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = if (instance.symbol) |sym| .{ .external = .{ .sym = sym } } else .{ .function = try instance.pointer() } });
                     continue;
                 }
                 if (pool.image(p.target).external) |sym| {

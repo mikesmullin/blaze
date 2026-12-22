@@ -11,6 +11,8 @@ const elf = std.elf;
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
+const static_library = @import("static_library.zig");
+pub const Libraries = static_library.Libraries;
 /// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
 /// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
@@ -35,6 +37,8 @@ pub const LinkInput = struct {
     functions: []const Function = &.{},
     /// `.eh_frame` ends `rodata`.
     unwind: Tables = .{},
+    /// With these the image holds the C library and all else that it imports, and needs no loader.
+    libraries: ?*Libraries = null,
 };
 /// A name in the symbol table for a part of the code.
 pub const Function = struct { name: []const u8, at: u32, len: u32 };
@@ -359,12 +363,42 @@ const Library = struct {
         return false;
     }
 };
-const libraries = [_]Library{
+const shared_libraries = [_]Library{
     .{ .file = "libc.so.6", .prefixes = &.{""} },
     .{ .file = "libpthread.so.0", .prefixes = &.{ "pthread_", "sem_" } },
     .{ .file = "libm.so.6", .names = "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fdim fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos" },
     .{ .file = "libgcc_s.so.1", .prefixes = &.{"_Unwind_"} },
 };
+
+/// A name without a version is bound to the oldest function of that name. Of these the oldest one does something else:
+/// `realpath` refuses a null buffer, and the condition variables have another layout. Each has the lowest version that
+/// does what the headers say. The other machine came after all of them.
+const versions = [_]struct { version: []const u8, names: []const u8 }{
+    .{ .version = "GLIBC_2.3", .names = "realpath" },
+    .{ .version = "GLIBC_2.3.2", .names = "pthread_cond_init pthread_cond_destroy pthread_cond_wait pthread_cond_timedwait pthread_cond_signal pthread_cond_broadcast" },
+    .{ .version = "GLIBC_2.3.3", .names = "nftw nftw64 timer_create timer_delete timer_getoverrun timer_gettime timer_settime" },
+    .{ .version = "GLIBC_2.3.4", .names = "sched_getaffinity sched_setaffinity pthread_getaffinity_np pthread_setaffinity_np regexec" },
+    .{ .version = "GLIBC_2.15", .names = "posix_spawn posix_spawnp" },
+};
+/// Which of `versions` a symbol needs.
+fn versionOf(machine: Machine, symbol: []const u8) ?usize {
+    if (machine != .x86_64) return null;
+    for (versions, 0..) |v, i| {
+        var it = std.mem.tokenizeScalar(u8, v.names, ' ');
+        while (it.next()) |name| if (std.mem.eql(u8, name, symbol)) return i;
+    }
+    return null;
+}
+/// Of a name, as the loader compares versions.
+fn symbolHash(name: []const u8) u32 {
+    var h: u32 = 0;
+    for (name) |c| {
+        h = (h << 4) +% c;
+        const top = h & 0xf000_0000;
+        h = (h ^ top >> 24) & ~top;
+    }
+    return h;
+}
 
 /// In the order of the image and of the section headers. An empty one gets no header.
 const Section = enum {
@@ -372,18 +406,24 @@ const Section = enum {
     dynstr,
     dynsym,
     hash,
+    version,
+    version_r,
     rela,
     start,
     text,
     rodata,
     eh_frame,
     eh_frame_hdr,
+    library_text,
+    library_rodata,
     tdata,
     tbss,
     got,
     dynamic,
+    library_data,
     data,
     bss,
+    library_bss,
     strtab,
     symtab,
     shstrtab,
@@ -396,12 +436,18 @@ const Section = enum {
             .dynstr => .{ .name = ".dynstr", .kind = elf.SHT_STRTAB },
             .dynsym => .{ .name = ".dynsym", .kind = elf.SHT_DYNSYM, .entry = 24, .link = .dynstr },
             .hash => .{ .name = ".hash", .kind = elf.SHT_HASH, .entry = 4, .link = .dynsym },
+            .version => .{ .name = ".gnu.version", .kind = elf.SHT_GNU_VERSYM, .entry = 2, .link = .dynsym },
+            .version_r => .{ .name = ".gnu.version_r", .kind = elf.SHT_GNU_VERNEED, .link = .dynstr },
             .rela => .{ .name = ".rela.dyn", .kind = elf.SHT_RELA, .entry = 24, .link = .dynsym },
             .start => .{ .name = ".start", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
             .text => .{ .name = ".text", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
             .rodata => .{ .name = ".rodata" },
             .eh_frame => .{ .name = ".eh_frame" },
             .eh_frame_hdr => .{ .name = ".eh_frame_hdr" },
+            .library_text => .{ .name = ".text.library", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
+            .library_rodata => .{ .name = ".rodata.library" },
+            .library_data => .{ .name = ".data.library", .flags = write },
+            .library_bss => .{ .name = ".bss.library", .kind = elf.SHT_NOBITS, .flags = write },
             .tdata => .{ .name = ".tdata", .flags = write | elf.SHF_TLS },
             .tbss => .{ .name = ".tbss", .kind = elf.SHT_NOBITS, .flags = write | elf.SHF_TLS },
             .got => .{ .name = ".got", .flags = write, .entry = 8 },
@@ -445,7 +491,8 @@ const Layout = struct {
 };
 
 /// How the unwinder finds the entry of a frame: by halves, among the starts of the functions that have one.
-fn frameIndex(out: []u8, tables: *const Tables, at: u64, image: u64) void {
+/// Those of a library come after ours, as their code does.
+fn frameIndex(out: []u8, tables: *const Tables, library: []const static_library.Linker.Framed, at: u64, image: u64) void {
     const pcrel_sdata4 = 0x1b;
     const udata4 = 0x03;
     const datarel_sdata4 = 0x3b;
@@ -461,12 +508,18 @@ fn frameIndex(out: []u8, tables: *const Tables, at: u64, image: u64) void {
         record(out, row, .{ from(at, image + e.function), from(at, frames + entry) });
         row += 8;
     };
+    for (library) |f| {
+        record(out, row, .{ from(at, f.function), from(at, f.entry) });
+        row += 8;
+    }
     std.debug.assert(row == out.len);
 }
 
 pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const facts = machine.facts();
-    const linked = input.extern_syms.len != 0;
+    // The loader binds the imports, or this does. The C library starts the program either way.
+    const linked = input.extern_syms.len != 0 and input.libraries == null;
+    const hosted = linked or input.libraries != null;
     if (input.entry_offset >= input.code.len) return error.InvalidEntryFn;
     for ([_]usize{ input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, input.threads.size }) |n| if (n > limit) return error.ImageTooLarge;
     if (!ssa.Module.validGlobalAlignment(input.globals_alignment)) return error.InvalidGlobalAlignment;
@@ -507,39 +560,69 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
 
     // The start code has the last import.
-    const imports = if (linked) input.extern_syms.len + 1 else 0;
+    const imports = if (hosted) input.extern_syms.len + 1 else 0;
+    const libc_start = "__libc_start_main";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var library: ?static_library.Linker = null;
+    if (input.libraries) |libraries| {
+        // The relocations of the other machine are not known yet.
+        if (machine != .x86_64) return error.UnsupportedLibrary;
+        library = .{ .a = arena.allocator(), .libraries = libraries };
+        for (input.extern_syms) |s| {
+            const import = try ssa.Import.parse(s);
+            // An archive is searched for every name, whichever library a declaration names.
+            if (import.library != null and import.found()) return error.UnsupportedLibrary;
+            try library.?.want(import.name);
+        }
+        try library.?.want(libc_start);
+        try library.?.close();
+    }
+    const parts: static_library.Parts = if (library) |x| x.parts else .initFill(.{});
+    for (parts.values) |x| if (x.len > limit) return error.ImageTooLarge;
     var strings: std.ArrayList(u8) = .empty;
     defer strings.deinit(a);
-    const Symbol = struct { name: u32, weak: bool };
-    const symbols = try a.alloc(Symbol, imports);
+    const Symbol = struct { name: u32, weak: bool, version: ?usize };
+    const symbols = try a.alloc(Symbol, if (linked) imports else 0);
     defer a.free(symbols);
     var tags: std.ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
+    // Of `versions`: where the name of each one that is needed lies.
+    var needed: [versions.len]?u32 = @splat(null);
+    var libc_name: u32 = 0;
+    var needs: u16 = 0;
     if (linked) {
         try strings.append(a, 0);
-        for (libraries) |library| {
+        for (shared_libraries) |shared| {
             for (input.extern_syms) |s| {
-                if (!library.has((try ssa.Import.parse(s)).name)) continue;
+                if (!shared.has((try ssa.Import.parse(s)).name)) continue;
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
-                try strings.print(a, "{s}\x00", .{library.file});
+                if (std.mem.eql(u8, shared.file, "libc.so.6")) libc_name = @intCast(strings.items.len);
+                try strings.print(a, "{s}\x00", .{shared.file});
                 break;
             }
         }
         for (symbols, 0..) |*slot, i| {
-            const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
+            const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else libc_start);
             if (import.library != null) return error.UnsupportedLibrary;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
-            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak };
+            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = versionOf(machine, import.name) };
             try strings.print(a, "{s}\x00", .{import.name});
         }
+        for (symbols) |symbol| if (symbol.version) |v| if (needed[v] == null) {
+            needed[v] = @intCast(strings.items.len);
+            needs += 1;
+            try strings.print(a, "{s}\x00", .{versions[v].version});
+        };
     }
 
-    const writable = linked or tls != null or globals.len != 0;
+    const writable = hosted or tls != null or globals.len != 0;
     const frames = std.math.sub(usize, input.unwind.frames, input.code.len) catch if (input.unwind.len != 0) return error.InvalidPatch else 0;
     const literals = if (input.unwind.len == 0) input.rodata.len else frames;
     if (literals + input.unwind.len > input.rodata.len) return error.InvalidPatch;
     var framed: usize = 0;
     for (input.unwind.entries) |e| framed += @intFromBool(e.at != null);
+    if (library) |x| framed += x.frames.items.len;
     const segments: usize = 2 + @as(usize, @intFromBool(input.unwind.len != 0)) + 2 * @as(usize, @intFromBool(linked)) + @intFromBool(writable) + @intFromBool(tls != null);
     var l: Layout = .{ .page = facts.page, .end = 64 + 56 * segments };
     if (linked) {
@@ -547,9 +630,13 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.dynstr, strings.items.len, 1);
         try l.add(.dynsym, 24 * (imports + 1), 8);
         try l.add(.hash, 4 * (imports + 4), 4);
+        if (needs != 0) {
+            try l.add(.version, 2 * (imports + 1), 2);
+            try l.add(.version_r, 16 * (@as(usize, needs) + 1), 8);
+        }
         try l.add(.rela, 24 * (imports + bound), 8);
     }
-    var start: Start = .{ .tls = tls, .libc = if (linked) base else null };
+    var start: Start = .{ .tls = tls, .libc = if (hosted) base else null };
     try l.add(.start, start.code(machine).len, 16);
     // Code generators align literals from the start of the code, at most to this.
     try l.add(.text, input.code.len, ssa.Module.max_global_alignment);
@@ -558,14 +645,19 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.eh_frame, input.rodata.len - literals, 1);
         try l.add(.eh_frame_hdr, 12 + 8 * framed, 4);
     }
+    if (library != null) {
+        try l.add(.library_text, @intCast(parts.get(.code).len), @intCast(parts.get(.code).alignment));
+        try l.add(.library_rodata, @intCast(parts.get(.rodata).len), @intCast(parts.get(.rodata).alignment));
+    }
     const readable = l.end;
     if (tls) |t| {
         try l.add(.tdata, t.template, t.alignment);
         try l.add(.tbss, t.size - t.template, 1);
     }
+    if (hosted) try l.add(.got, 8 * (imports + if (library) |x| x.slots.count() else 0), 8);
     if (linked) {
         const fixed = 9;
-        try l.add(.got, 8 * imports, 8);
+        if (needs != 0) try tags.appendSlice(a, &[_][2]u64{ .{ elf.DT_VERSYM, l.address(.version) }, .{ elf.DT_VERNEED, l.address(.version_r) }, .{ elf.DT_VERNEEDNUM, 1 } });
         try l.add(.dynamic, 16 * (tags.items.len + fixed), 8);
         try tags.appendSlice(a, &[fixed][2]u64{
             .{ elf.DT_HASH, l.address(.hash) },
@@ -579,10 +671,19 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .{ elf.DT_NULL, 0 },
         });
     }
+    if (library != null) try l.add(.library_data, @intCast(parts.get(.data).len), @intCast(parts.get(.data).alignment));
     try l.add(.data, filled, input.globals_alignment);
     try l.add(.bss, globals.len - filled, 1);
     const loaded = l.end;
-    if (loaded + globals.len > limit) return error.ImageTooLarge;
+    // Two ranges without bytes follow each other in memory, not in the file.
+    var occupied = loaded + globals.len - filled;
+    if (library != null) {
+        const p = parts.get(.bss);
+        const at = std.mem.alignForward(usize, occupied, @intCast(p.alignment));
+        l.places.set(.library_bss, .{ .at = at, .len = @intCast(p.len), .alignment = @intCast(p.alignment) });
+        occupied = at + @as(usize, @intCast(p.len));
+    }
+    if (loaded + globals.len > limit or occupied > limit) return error.ImageTooLarge;
     if (input.functions.len != 0) {
         var text: usize = 1;
         for (input.functions) |f| {
@@ -609,7 +710,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     start.at = l.address(.start);
     start.main = l.address(.text) + input.entry_offset;
     start.template = l.address(.tdata);
-    if (linked) start.libc = l.address(.got) + 8 * (imports - 1);
+    if (hosted) start.libc = l.address(.got) + 8 * (imports - 1);
     const code = start.code(machine);
     std.debug.assert(code.len == l.places.get(.start).len);
 
@@ -638,7 +739,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         list[4].?.flags = 6;
     }
     list[1] = .{ .kind = .LOAD, .flags = 5, .address = base, .file = readable, .memory = readable, .alignment = facts.page };
-    if (writable) list[2] = .{ .kind = .LOAD, .flags = 6, .at = readable, .address = base + readable + facts.page, .file = loaded - readable, .memory = loaded - readable + globals.len - filled, .alignment = facts.page };
+    if (writable) list[2] = .{ .kind = .LOAD, .flags = 6, .at = readable, .address = base + readable + facts.page, .file = loaded - readable, .memory = occupied - readable, .alignment = facts.page };
     if (tls) |t| {
         list[3] = place(&l, .tdata);
         list[3].?.kind = .TLS;
@@ -649,7 +750,6 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     if (input.unwind.len != 0) {
         list[6] = place(&l, .eh_frame_hdr);
         list[6].?.kind = .GNU_EH_FRAME;
-        frameIndex(b[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len], &input.unwind, l.address(.eh_frame_hdr), l.address(.text));
     }
     for (list) |entry| if (entry) |s| {
         record(b, segment, .{ @as(u32, @backingInt(s.kind)), s.flags, @as(u64, s.at), s.address, s.address, @as(u64, s.file), @as(u64, s.memory), s.alignment });
@@ -672,6 +772,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             @as(u32, switch (s) {
                 .dynsym => 1,
                 .symtab => @intCast(input.functions.len + 1),
+                // One library.
+                .version_r => 1,
                 else => 0,
             }),
             @as(u64, if (skip == 0) p.alignment else 1),         row.entry,
@@ -711,8 +813,58 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) }); // no type
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
         }
+        if (needs != 0) {
+            // 1 is a name without a version, and a program's own versions would come before these.
+            const first = 2;
+            for (symbols, 1..) |symbol, i| put(u16, b, l.at(.version) + 2 * i, if (symbol.version) |v| first + @as(u16, @intCast(v)) else 1);
+            record(b, l.at(.version_r), .{ @as(u16, 1), needs, libc_name, @as(u32, 16), @as(u32, 0) });
+            var row = l.at(.version_r) + 16;
+            var left = needs;
+            for (needed, versions, 0..) |known, v, i| if (known) |at| {
+                left -= 1;
+                record(b, row, .{ symbolHash(v.version), @as(u16, 0), first + @as(u16, @intCast(i)), at, @as(u32, if (left == 0) 0 else 16) });
+                row += 16;
+            };
+        }
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
+
+    var library_frames: []const static_library.Linker.Framed = &.{};
+    var bound_to: []u64 = &.{};
+    if (library) |*x| {
+        var own: std.ArrayList(@typeInfo(@FieldType(static_library.Places, "own")).pointer.child) = .empty;
+        // The C library calls what lies between two such names. Both are 0 where there is nothing.
+        inline for (.{ "preinit_array", "init_array", "fini_array" }) |array| {
+            var from: u64 = 0;
+            var to: u64 = 0;
+            for (input.sections) |s| if (s.len != 0 and std.mem.eql(u8, s.name, "." ++ array)) {
+                if (to != 0 and to != l.address(.data) + s.at) return error.InvalidSection;
+                if (to == 0) from = l.address(.data) + s.at;
+                to = l.address(.data) + s.at + s.len;
+            };
+            try own.append(x.a, .{ "__" ++ array ++ "_start", from });
+            try own.append(x.a, .{ "__" ++ array ++ "_end", to });
+        }
+        try own.append(x.a, .{ "__ehdr_start", base });
+        var places: static_library.Places = .{ .own = own.items };
+        inline for (.{ .{ .code, .library_text }, .{ .rodata, .library_rodata }, .{ .data, .library_data }, .{ .bss, .library_bss } }) |pair| {
+            places.parts.set(pair[0], .{ .address = l.address(pair[1]), .at = l.at(pair[1]) });
+        }
+        places.got = .{ .address = l.address(.got) + 8 * imports, .at = l.at(.got) + 8 * imports };
+        try x.write(b, &places);
+        library_frames = try x.frameRows(b, &places);
+        bound_to = try x.a.alloc(u64, imports);
+        for (bound_to, 0..) |*to, i| {
+            const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else libc_start);
+            to.* = try x.address(import.name, &places) orelse if (import.weak) 0 else {
+                input.libraries.?.about = try a.dupe(u8, import.name);
+                return error.UndefinedSymbol;
+            };
+            put(u64, b, l.at(.got) + 8 * i, to.*);
+        }
+    }
+
+    if (input.unwind.len != 0) frameIndex(b[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len], &input.unwind, library_frames, l.address(.eh_frame_hdr), l.address(.text));
 
     for (std.enums.values(Site)) |site| {
         const len = site.len(machine);
@@ -743,6 +895,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     for (input.data_pointers) |p| {
         const target = switch (p.target) {
             .external => |to| {
+                if (library != null) {
+                    const address = bound_to[to.sym] +% @as(u64, @bitCast(@as(i64, to.distance)));
+                    put(u64, b, if (p.at < globals.len) l.at(.data) + p.at else l.at(.tdata) + p.at - globals.len, if (bound_to[to.sym] == 0) 0 else address);
+                    continue;
+                }
                 const at = if (p.at < globals.len) l.address(.data) + p.at else l.address(.tdata) + p.at - globals.len;
                 record(b, l.at(.rela) + 24 * bind, .{ at, facts.address, to.sym + 1, @as(i64, to.distance) });
                 bind += 1;
@@ -762,7 +919,7 @@ pub const Compiled = union(Machine) {
     aarch64: *const aarch64.CompiledModule,
 };
 
-pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u8 {
+pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId, libraries: ?*Libraries) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -799,6 +956,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             }
             return emitLinkedElf(a, machine, .{
                 .functions = functions,
+                .libraries = libraries,
                 .unwind = c.unwind,
                 .code = bytes[0..code_len],
                 .rodata = bytes[code_len..],

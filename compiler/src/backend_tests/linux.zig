@@ -21,8 +21,8 @@ const here: ?elf64.Machine = if (builtin.os.tag != .linux) null else switch (bui
 
 fn link(a: A, machine: elf64.Machine, m: *const Module, main: ssa.FnId) ![]u8 {
     switch (machine) {
-        .x86_64 => return elf64.emitExecutable(a, .{ .x86_64 = &try x86_64.compileModule(a, m, .native) }, main),
-        .aarch64 => return elf64.emitExecutable(a, .{ .aarch64 = &try aarch64.compileModule(a, m, .linux, .{}) }, main),
+        .x86_64 => return elf64.emitExecutable(a, .{ .x86_64 = &try x86_64.compileModule(a, m, .native) }, main, null),
+        .aarch64 => return elf64.emitExecutable(a, .{ .aarch64 = &try aarch64.compileModule(a, m, .linux, .{}) }, main, null),
     }
 }
 
@@ -370,5 +370,164 @@ test "rust.code a C main's result is the exit status on Linux" {
         var product: mono.Product = .{};
         try @import("../rust/compile.zig").single(a, try std.mem.concat(a, u8, &.{ prefix, row[0], "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { status() }" }), null, &product);
         try expectRun(a, &product.module, product.entry, .{ .code = row[1] });
+    }
+}
+
+/// A static library of members with one section of code and one of data each.
+const Archive = struct {
+    a: A,
+    members: std.ArrayList(u8) = .empty,
+    index: std.ArrayList(struct { []const u8, u32 }) = .empty,
+
+    const Symbol = struct { name: []const u8, bind: u8 = 1, section: u16 = 0, value: u64 = 0, len: u64 = 0 };
+    const Reference = struct { at: u64, symbol: u32, kind: u32, addend: i64 = 0 };
+    const code = 1;
+    const data = 2;
+    const common = 0xfff2;
+
+    fn put(out: *std.ArrayList(u8), a: A, value: anytype) !void {
+        try out.appendSlice(a, &std.mem.toBytes(value));
+    }
+
+    fn add(l: *Archive, text: []const u8, words: []const u8, symbols: []const Symbol, in_code: []const Reference, in_data: []const Reference) !void {
+        const a = l.a;
+        var names: std.ArrayList(u8) = .empty;
+        try names.append(a, 0);
+        var table: std.ArrayList(u8) = .empty;
+        try table.appendNTimes(a, 0, 24);
+        for (symbols) |s| {
+            if (s.section != 0) try l.index.append(a, .{ s.name, @intCast(l.members.items.len) });
+            try put(&table, a, @as(u32, @intCast(names.items.len)));
+            try table.appendSlice(a, &.{ s.bind << 4, 0 });
+            try put(&table, a, s.section);
+            try put(&table, a, s.value);
+            try put(&table, a, s.len);
+            try names.print(a, "{s}\x00", .{s.name});
+        }
+        var lists: [2]std.ArrayList(u8) = @splat(.empty);
+        for (&lists, [_][]const Reference{ in_code, in_data }) |*list, references| for (references) |r| {
+            try put(list, a, r.at);
+            try put(list, a, @as(u64, r.symbol + 1) << 32 | r.kind);
+            try put(list, a, r.addend);
+        };
+        var body: std.ArrayList(u8) = .empty;
+        var headers: std.ArrayList(u8) = .empty;
+        try headers.appendNTimes(a, 0, 64);
+        const Row = struct { u32, u64, []const u8, u32, u32, u64 };
+        for ([_]Row{
+            .{ elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, text, 0, 0, 16 },
+            .{ elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, words, 0, 0, 8 },
+            .{ elf.SHT_SYMTAB, 0, table.items, 4, 1, 8 },
+            .{ elf.SHT_STRTAB, 0, names.items, 0, 0, 1 },
+            .{ elf.SHT_RELA, 0, lists[0].items, 3, code, 8 },
+            .{ elf.SHT_RELA, 0, lists[1].items, 3, data, 8 },
+        }) |row| {
+            try put(&headers, a, @as(u32, 0));
+            try put(&headers, a, row[0]);
+            try put(&headers, a, row[1]);
+            try put(&headers, a, @as(u64, 0));
+            try put(&headers, a, @as(u64, 64 + body.items.len));
+            try put(&headers, a, @as(u64, row[2].len));
+            try put(&headers, a, row[3]);
+            try put(&headers, a, row[4]);
+            try put(&headers, a, row[5]);
+            try put(&headers, a, @as(u64, 0));
+            try body.appendSlice(a, row[2]);
+        }
+        const len = 64 + body.items.len + headers.items.len;
+        try l.members.print(a, "{s: <48}{d: <10}`\n", .{ "member/", len });
+        try l.members.appendSlice(a, "\x7fELF\x02\x01\x01" ++ @as([9]u8, @splat(0)));
+        try put(&l.members, a, [2]u16{ 1, 62 });
+        try put(&l.members, a, @as(u32, 1));
+        try put(&l.members, a, [3]u64{ 0, 0, 64 + body.items.len });
+        try put(&l.members, a, @as(u32, 0));
+        try put(&l.members, a, [6]u16{ 64, 0, 0, 64, 7, 4 });
+        try l.members.appendSlice(a, body.items);
+        try l.members.appendSlice(a, headers.items);
+        if (l.members.items.len % 2 != 0) try l.members.append(a, '\n');
+    }
+
+    fn file(l: *Archive) ![]const u8 {
+        const a = l.a;
+        var len: usize = 4 + 4 * l.index.items.len;
+        for (l.index.items) |i| len += i[0].len + 1;
+        const first = 8 + 60 + std.mem.alignForward(usize, len, 2);
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(a, "!<arch>\n{s: <48}{d: <10}`\n", .{ "/", len });
+        try put(&out, a, std.mem.nativeToBig(u32, @intCast(l.index.items.len)));
+        for (l.index.items) |i| try put(&out, a, std.mem.nativeToBig(u32, @intCast(first + i[1])));
+        for (l.index.items) |i| try out.print(a, "{s}\x00", .{i[0]});
+        try out.appendNTimes(a, '\n', first - out.items.len);
+        try out.appendSlice(a, l.members.items);
+        return out.items;
+    }
+
+    /// Calls its first argument, and ends the process with the answer.
+    fn start(l: *Archive) !void {
+        try l.add("\xff\xd7\x89\xc7\xb8\xe7\x00\x00\x00\x0f\x05", "", &.{.{ .name = "__libc_start_main", .section = code }}, &.{}, &.{});
+    }
+};
+
+test "Linux images hold the members of static libraries that they need" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l: Archive = .{ .a = a };
+    try l.start();
+    // mov rax, [rip + pointer]; mov eax, [rax]; add eax, [rip + shared]; mov rcx, [rip + slot of other]; add eax, [rcx]; ret
+    const sum = "\x48\x8b\x05\x00\x00\x00\x00\x8b\x00\x03\x05\x00\x00\x00\x00\x48\x8b\x0d\x00\x00\x00\x00\x03\x01\xc3";
+    const symbols = [_]Archive.Symbol{
+        .{ .name = "sum", .section = Archive.code },
+        .{ .name = "pointer", .bind = 0, .section = Archive.data },
+        .{ .name = "five", .bind = 0, .section = Archive.data, .value = 8 },
+        .{ .name = "shared", .section = Archive.common, .value = 4, .len = 4 },
+        .{ .name = "other" },
+        .{ .name = "nowhere", .bind = 2 },
+    };
+    const in_code = [_]Archive.Reference{ .{ .at = 3, .symbol = 1, .kind = 2, .addend = -4 }, .{ .at = 11, .symbol = 3, .kind = 2, .addend = -4 }, .{ .at = 18, .symbol = 4, .kind = 9, .addend = -4 } };
+    const in_data = [_]Archive.Reference{ .{ .at = 0, .symbol = 2, .kind = 1 }, .{ .at = 16, .symbol = 5, .kind = 1 } };
+    try l.add(sum, "\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff", &symbols, &in_code, &in_data);
+    // The larger of two common ones counts, and a weak definition gives way.
+    try l.add("", "\x07\x00\x00\x00\x00\x00\x00\x00", &.{ .{ .name = "other", .section = Archive.data }, .{ .name = "shared", .section = Archive.common, .value = 64, .len = 128 }, .{ .name = "sum", .bind = 2, .section = Archive.data } }, &.{}, &.{});
+    try l.add("", "", &.{ .{ .name = "unused", .section = Archive.code }, .{ .name = "missing" } }, &.{.{ .at = 0, .symbol = 1, .kind = 2 }}, &.{});
+    const library = try l.file();
+
+    // call [rip + slot of sum]; ret
+    const input: elf64.LinkInput = .{ .code = "\x50\xff\x15\x00\x00\x00\x00\x59\xc3", .extern_syms = &.{ "sum", "absent?" }, .extern_patches = &.{.{ .offset = 3, .target = 0 }} };
+    var libraries: elf64.Libraries = .{ .files = &.{library} };
+    var whole = input;
+    whole.libraries = &libraries;
+    const bytes = try elf64.emitLinkedElf(a, .x86_64, whole);
+    const r = try Reader.init(bytes);
+    for ([_][]const u8{ ".interp", ".dynamic", ".dynsym", ".rela.dyn" }) |name| try testing.expectEqual(null, try r.section(name));
+    try testing.expect((try r.section(".bss.library")).?.size == 128 and (try r.section(".bss.library")).?.addr % 64 == 0);
+    const slots = (try r.section(".got")).?.addr;
+    try testing.expectEqual(0, try r.word(slots + 8));
+    try testing.expectEqual(0, try r.word((try r.section(".data.library")).?.addr + 16));
+    if (here == .x86_64) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "program", .data = bytes, .flags = .{ .permissions = .fromMode(0o755) } });
+        const file = try tmp.dir.realPathFileAlloc(testing.io, "program", a);
+        const got = try std.process.run(a, testing.io, .{ .argv = &.{file} });
+        try exits.expect(a, file, &.{}, got.term, 12);
+    }
+
+    whole.extern_syms = &.{ "sum", "unused" };
+    try testing.expectError(error.UndefinedSymbol, elf64.emitLinkedElf(a, .x86_64, whole));
+    try testing.expectEqualStrings("missing", libraries.about);
+    whole.extern_syms = &.{ "sum", "absent" };
+    try testing.expectError(error.UndefinedSymbol, elf64.emitLinkedElf(a, .x86_64, whole));
+    try testing.expectEqualStrings("absent", libraries.about);
+    try testing.expectError(error.UnsupportedLibrary, elf64.emitLinkedElf(a, .aarch64, whole));
+    // A file that was cut anywhere is refused.
+    whole.extern_syms = input.extern_syms;
+    var len: usize = 0;
+    while (len < library.len) : (len += 7) {
+        libraries.files = &.{library[0..len]};
+        if (elf64.emitLinkedElf(a, .x86_64, whole)) |_| {
+            // Only what nothing needs was cut.
+            try testing.expect(len > library.len / 2);
+        } else |_| {}
     }
 }

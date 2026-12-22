@@ -305,25 +305,27 @@ pub const Parts = struct {
     worker: S,
     library: S,
     shim: S,
-    parents: S,
+    /// Null on Linux, where a script has a root of its own and the directories above its own ones are real.
+    parents: ?S,
     zig: S,
 
     /// Those that were installed with this program, whether they are there or not. `home` is the person's.
     pub fn beside(a: A, io: std.Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
-        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, "libblaze-macro-host.dylib" }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try join(a, &.{ home, ".local", "zig" }) };
+        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, "libblaze-macro-host" ++ suffix }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = if (interposes) try join(a, &.{ bin, parents_name }) else null, .zig = try join(a, &.{ home, ".local", "zig" }) };
     }
 
     /// Those of `store`. Null for tools that were installed before scripts had a C compiler.
     pub fn installed(a: A, store: Store) !?Parts {
         const chain = try store.toolchain(a) orelse return null;
-        return .{ .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .shim = try join(a, &.{ chain.shims, "rustc" }), .parents = try join(a, &.{ chain.shims, parents_name }), .zig = chain.zig };
+        return .{ .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .shim = try join(a, &.{ chain.shims, "rustc" }), .parents = if (interposes) try join(a, &.{ chain.shims, parents_name }) else null, .zig = chain.zig };
     }
 
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
-        for ([_][2]S{ .{ self.worker, other.worker }, .{ self.library, other.library }, .{ self.shim, other.shim }, .{ self.parents, other.parents } }) |pair| {
+        for ([_][2]?S{ .{ self.worker, other.worker }, .{ self.library, other.library }, .{ self.shim, other.shim }, .{ self.parents, other.parents } }) |both| {
+            const pair = [2]S{ both[0] orelse continue, both[1] orelse return false };
             const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err| if (err == error.FileNotFound) return false else return err;
             if (!std.mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
@@ -331,7 +333,9 @@ pub const Parts = struct {
         return true;
     }
 };
-const parents_name = "libblaze-host-parents.dylib";
+const interposes = @import("builtin").os.tag != .linux;
+const suffix = if (interposes) ".dylib" else ".so";
+const parents_name = "libblaze-host-parents" ++ suffix;
 
 /// Fills the store. Only the holder of HOME/lock has one.
 pub const Builder = struct {
@@ -343,7 +347,7 @@ pub const Builder = struct {
         const cwd = Dir.cwd();
         const toolchain = try cwd.realPathFileAlloc(io, zig, a);
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
-        var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned) };
+        var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = try sees(a, io, if (from.parents) |parents| &.{ worker, shim, parents } else &.{ worker, shim }, pinned) };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         store.library = try std.mem.concat(a, u8, &.{ "macros-", (try hex(a, try cache.fileHash(io, cwd, library)))[0..16] });
         _ = try cwd.updateFile(io, library, cwd, try store.macroLibrary(a), .{});
@@ -353,7 +357,7 @@ pub const Builder = struct {
         for (host.tool_broker.Tools.names) |name| {
             _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
         }
-        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), parents_name }), .{});
+        if (from.parents) |parents| _ = try cwd.updateFile(io, parents, cwd, try join(a, &.{ try store.tool(a, "bin"), parents_name }), .{});
         try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));
         return .{ .store = store };
     }
@@ -522,7 +526,7 @@ test "rust.host a new macro library keeps the tools and the output directories o
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
             var from = Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
-            inline for (comptime std.meta.fieldNames(Parts)) |name| @field(from, name) = try join(b, &.{ root, @field(from, name) });
+            inline for (comptime std.meta.fieldNames(Parts)) |name| @field(from, name) = try join(b, &.{ root, if (@FieldType(Parts, name) == ?S) @field(from, name).? else @field(from, name) });
             return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
     };

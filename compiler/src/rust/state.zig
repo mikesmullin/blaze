@@ -420,6 +420,7 @@ pub const Gap = error{
     UnsupportedEagerMacro,
     UnsupportedForcedKeyword,
     UnsupportedHostFile,
+    UnsupportedHostLibrary,
     UnsupportedHostProgram,
     UnsupportedLockHeader,
     UnsupportedLockVersion,

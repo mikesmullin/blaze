@@ -84,6 +84,8 @@ pub const Ready = struct {
                 if (std.mem.eql(u8, last, u.package.dir)) continue;
                 try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
             }
+            // `include_str!("../../notice.txt")` names a file that all packages of the workspace share.
+            if (plan.printed) |p| try roots.append(a, p.dir);
         }
         if (scripts) |from| switch (from) {
             .stored => |r| {

@@ -32,6 +32,7 @@ const Dir = std.Io.Dir;
 const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 const join = std.fs.path.join;
+const below = @import("../paths.zig").below;
 
 /// One run may use 5 s and answer 4 MiB. A batch that fails is halved.
 const most_calls = 256;
@@ -59,6 +60,8 @@ pub const Macros = struct {
     own: ?struct { macros: *const Macros, units: []const bool } = null,
     /// By unit: why a macro crate has no program. Empty where nobody tried.
     why: []const S = &.{},
+    /// Where the package at hand and those beside it lie. A call of one of them can name a file outside its package.
+    workspace: ?S = null,
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
     twin: ?Twin = null,
@@ -114,8 +117,8 @@ const Caller = struct {
 
     fn run(context: *anyopaque, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) anyerror!void {
         const self: *Caller = @ptrCast(@alignCast(context));
-        if (builtin.os.tag != .macos) {
-            @memset(answers, .{ .gap = "macros only run on macOS" });
+        if (builtin.os.tag != .macos and builtin.os.tag != .linux) {
+            @memset(answers, .{ .gap = "macros only run on macOS and Linux" });
             return;
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -183,11 +186,14 @@ const Work = struct {
     args: ?S,
     places: []const Location = &.{},
     wide: bool = false,
+    /// Of a wide one: what its text names in the workspace outside the package. Null until somebody looked.
+    beside: ?[]const Grant = null,
     /// Why it wants the files of the package.
     why: S = "",
     key: Digest = undefined,
 
     fn together(x: *const Work, y: *const Work) bool {
+        for ([_]*const Work{ x, y }) |w| if (w.beside) |list| if (list.len != 0) return false;
         return x.wide == y.wide and std.mem.eql(u8, &x.home.id, &y.home.id);
     }
     fn before(_: void, x: Work, y: Work) bool {
@@ -276,10 +282,47 @@ const Run = struct {
         return slot.*.?;
     }
 
+    /// `include_dir!("$CARGO_MANIFEST_DIR/../web")` reads outside its package. Only what a string of the call names is
+    /// given, so that the rest of the workspace stays unseen and is no input.
+    fn named(r: *Run, call: *const proc.Call) ![]const Grant {
+        const m = r.caller.macros;
+        const package = r.caller.units[r.caller.index].package.dir;
+        const workspace = m.workspace orelse return &.{};
+        if (below(workspace, package) == null) return &.{};
+        var out: std.ArrayList(Grant) = .empty;
+        for ([_]?proc.Input{ call.input, call.args }) |part| if (part) |input| for (input.first..input.last) |i| {
+            const word = input.view.word(@intCast(i));
+            if (word.len < 4 or word[0] != '"' or word[word.len - 1] != '"') continue;
+            var text = word[1 .. word.len - 1];
+            for ([_]S{ "$CARGO_MANIFEST_DIR/", "${CARGO_MANIFEST_DIR}/" }) |own| {
+                if (std.mem.startsWith(u8, text, own)) text = text[own.len..];
+            }
+            if (std.fs.path.isAbsolute(text) or std.mem.find(u8, text, "..") == null or std.mem.findAny(u8, text, "\\\x00") != null) continue;
+            const real = Dir.cwd().realPathFileAlloc(m.io, try join(r.a, &.{ package, text }), r.a) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.NameTooLong => continue,
+                else => return err,
+            };
+            if (below(workspace, real) == null or below(package, real) != null or std.mem.eql(u8, package, real)) continue;
+            for (out.items) |old| {
+                if (std.mem.eql(u8, old.source, real)) break;
+            } else {
+                const digest = switch ((try Dir.cwd().statFile(m.io, real, .{})).kind) {
+                    .directory => try cache.snapshot(r.a, m.io, real, .package, null),
+                    .file => try cache.fileHash(m.io, Dir.cwd(), real),
+                    else => continue,
+                };
+                try out.append(r.a, .{ .source = real, .digest = digest });
+            }
+        };
+        return out.items;
+    }
+
     fn identify(r: *Run, w: *Work) !void {
         const g = try r.grant(w.wide);
+        if (w.wide and w.beside == null) w.beside = try r.named(&r.calls[w.call]);
         var h = Hash.init(.{});
         for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        for (w.beside orelse &.{}) |other| for ([_]S{ "beside", other.source, &other.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -341,7 +384,16 @@ const Run = struct {
         var detail: S = "";
         const done = r.start(works, &detail) catch |err| {
             // A crash, a limit or a broken answer says nothing about the other calls.
-            if (works.len == 1 or err == error.OutOfMemory or err == error.Canceled) return r.failed(works[0].call, err, detail);
+            if (works.len == 1 or err == error.OutOfMemory or err == error.Canceled) {
+                // Where no panic is caught, it ends the program, and this can be one for want of the files of the package.
+                if (builtin.os.tag == .linux and builtin.cpu.arch != .x86_64 and err == error.HostGuestFailed and !works[0].wide) {
+                    var more = works[0];
+                    more.wide = true;
+                    more.why = detail;
+                    return r.pending.append(r.a, more);
+                }
+                return r.failed(works[0].call, err, detail);
+            }
             try r.launch(works[0 .. works.len / 2]);
             return r.launch(works[works.len / 2 ..]);
         };
@@ -364,8 +416,10 @@ const Run = struct {
         defer Dir.cwd().deleteTree(m.io, out) catch |err| std.debug.print("{s}: {t}\n", .{ out, err });
         const manifest: []const Env = &.{.{ .name = "CARGO_MANIFEST_PATH", .value = try join(a, &.{ g.source, "Cargo.toml" }) }};
         const seen = try std.mem.concat(a, Env, &.{ r.env, manifest });
-        var reads: []const S = &.{};
-        if (r.caller.output) |o| reads = try a.dupe(S, &.{o.out_dir});
+        var given: std.ArrayList(S) = .empty;
+        if (r.caller.output) |o| try given.append(a, o.out_dir);
+        for (works[0].beside orelse &.{}) |other| try given.append(a, other.source);
+        const reads: []const S = given.items;
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
@@ -391,7 +445,7 @@ const Run = struct {
     /// Only a run over the whole package can ask for the real path of a file, which macro_parents.c starts it again for.
     fn within(r: *Run, seen: []const Env, wide: bool, out: S) ![]const Env {
         const own = [_]Env{ .{ .name = "BLAZE_MACRO_HOST", .value = r.caller.macros.library }, .{ .name = "BLAZE_MACRO_AGAIN", .value = out } };
-        return std.mem.concat(r.a, Env, &.{ seen, own[0..if (wide) 2 else 1] });
+        return std.mem.concat(r.a, Env, &.{ seen, own[0..if (wide and builtin.os.tag == .macos) 2 else 1] });
     }
 
     fn settle(r: *Run, w: *const Work, answer: batch.Answer) !void {
@@ -599,10 +653,10 @@ test "rust.host a macro call without a program is a gap with its reason" {
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var wide: std.atomic.Value(bool) = .init(false);
     var m: Macros = .{ .wide = &wide, .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const mac = builtin.os.tag == .macos;
-    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (mac) "Show: MacroProgramNotCompiled" else "Show: macros only run on macOS"});
+    const runs = builtin.os.tag == .macos or builtin.os.tag == .linux;
+    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (runs) "Show: MacroProgramNotCompiled" else "Show: macros only run on macOS and Linux"});
     m.ids = &.{ null, null };
-    try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (mac) "same: MacroCrateWaitsForBuildScript" else "same: macros only run on macOS"});
+    try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (runs) "same: MacroCrateWaitsForBuildScript" else "same: macros only run on macOS and Linux"});
 }
 
 test "rust.host confined macros answer an ordinary crate, once per input" {

@@ -19,6 +19,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const a = r.a;
     const link = try @import("dispatch.zig").linkName(queue.q, queue.ts.get(c.callee.constant.ty).fn_def.def);
     const target = queue.out.target orelse return error.GapAssemblyTarget;
+    if (target == .sysv or target == .win64) if (try Intel.find(a, link)) |row| return intel(queue, r, block, row, link, depth);
     const row = (if (target == .aapcs64 or target == .apple_arm64) arm.find(link) else null) orelse return refuse(queue, link, "");
 
     // An argument that the instruction holds does not travel.
@@ -81,6 +82,109 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const frame = maker.make(&o, target, .{ .template = &.{.{ .text = text.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame }, inputs.items, in, out, depth);
+}
+
+/// An instruction of x86-64 whose registers are fixed.
+const Intel = struct {
+    text: []const u8,
+    /// One for each argument, by its size, and one for the result. An argument without a register is a constant that
+    /// takes the place of `#`.
+    in: []const Reg,
+    out: Reg,
+    /// Changed besides them.
+    changed: []const []const u8 = &.{},
+
+    const Reg = struct { []const u8, u8 };
+    const Row = struct { []const u8, Intel };
+    const x0: Reg = .{ "xmm0", 16 };
+    const x1: Reg = .{ "xmm1", 16 };
+    const x2: Reg = .{ "xmm2", 16 };
+    const y0: Reg = .{ "ymm0", 32 };
+    const y1: Reg = .{ "ymm1", 32 };
+    const constant: Reg = .{ "", 1 };
+
+    const rows = [_]Row{
+        // The library asks which registers the system keeps before it uses AVX, also for `mul_add` and `floor`.
+        .{ "xgetbv", .{ .text = "xgetbv\nshl rdx, 32\nor rax, rdx", .in = &.{.{ "ecx", 4 }}, .out = .{ "rax", 8 }, .changed = &.{"rdx"} } },
+        // A load that may lie across lines. Its result is that of any other.
+        .{ "sse3.ldu.dq", .{ .text = "movdqu xmm0, [rax]", .in = &.{.{ "rax", 8 }}, .out = x0 } },
+        .{ "avx.ldu.dq.256", .{ .text = "vmovdqu ymm0, [rax]", .in = &.{.{ "rax", 8 }}, .out = y0 } },
+        // The round constants are always in xmm0.
+        .{ "sha256rnds2", .{ .text = "sha256rnds2 xmm1, xmm2", .in = &.{ x1, x2, x0 }, .out = x1 } },
+        .{ "sha1rnds4", .{ .text = "sha1rnds4 xmm0, xmm1, #", .in = &.{ x0, x1, constant }, .out = x0 } },
+        .{ "pclmulqdq", .{ .text = "pclmulqdq xmm0, xmm1, #", .in = &.{ x0, x1, constant }, .out = x0 } },
+        .{ "aesni.aeskeygenassist", .{ .text = "aeskeygenassist xmm0, xmm0, #", .in = &.{ x0, constant }, .out = x0 } },
+        .{ "aesni.aesimc", .{ .text = "aesimc xmm0, xmm0", .in = &.{x0}, .out = x0 } },
+    };
+    /// Of two vectors, into the first: with 16 bytes, with 32, and the instruction.
+    const pairs = [_][3][]const u8{
+        .{ "ssse3.pshuf.b.128", "avx2.pshuf.b", "pshufb" },
+        .{ "ssse3.pmadd.ub.sw.128", "avx2.pmadd.ub.sw", "pmaddubsw" },
+        .{ "ssse3.pmul.hr.sw.128", "avx2.pmul.hr.sw", "pmulhrsw" },
+        .{ "sse2.pmulhu.w", "avx2.pmulhu.w", "pmulhuw" },
+        .{ "sse2.pmulh.w", "avx2.pmulh.w", "pmulhw" },
+        .{ "sse2.pmadd.wd", "avx2.pmadd.wd", "pmaddwd" },
+        .{ "sse2.psad.bw", "avx2.psad.bw", "psadbw" },
+        .{ "sse2.pavg.b", "avx2.pavg.b", "pavgb" },
+        .{ "sse2.pavg.w", "avx2.pavg.w", "pavgw" },
+        .{ "sse2.packsswb.128", "avx2.packsswb", "packsswb" },
+        .{ "sse2.packssdw.128", "avx2.packssdw", "packssdw" },
+        .{ "sse2.packuswb.128", "avx2.packuswb", "packuswb" },
+        .{ "sse41.packusdw", "avx2.packusdw", "packusdw" },
+        .{ "aesni.aesenc", "", "aesenc" },
+        .{ "aesni.aesenclast", "", "aesenclast" },
+        .{ "aesni.aesdec", "", "aesdec" },
+        .{ "aesni.aesdeclast", "", "aesdeclast" },
+        .{ "sha1msg1", "", "sha1msg1" },
+        .{ "sha1msg2", "", "sha1msg2" },
+        .{ "sha1nexte", "", "sha1nexte" },
+        .{ "sha256msg1", "", "sha256msg1" },
+        .{ "sha256msg2", "", "sha256msg2" },
+    };
+    fn find(a: std.mem.Allocator, link: []const u8) !?Intel {
+        const name = std.mem.cutPrefix(u8, link, "llvm.x86.") orelse return null;
+        for (rows) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p[0], name)) return .{ .text = try std.fmt.allocPrint(a, "{s} xmm0, xmm1", .{p[2]}), .in = &.{ x0, x1 }, .out = x0 };
+            if (std.mem.eql(u8, p[1], name)) return .{ .text = try std.fmt.allocPrint(a, "v{s} ymm0, ymm0, ymm1", .{p[2]}), .in = &.{ y0, y1 }, .out = y0 };
+        }
+        return null;
+    }
+};
+
+fn intel(queue: anytype, r: *Rewrite, block: *g.BlockInfo, row: Intel, link: []const u8, depth: u32) !void {
+    const a = r.a;
+    const c = block.terminator.call;
+    const all = try a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
+    const result = try r.typeOf(.{ .copy = c.dest });
+    if (all.len != row.in.len or (try queue.layout.get(result)).size != row.out[1]) return refuse(queue, link, " with these types");
+    var text = row.text;
+    // An argument that the instruction holds does not travel.
+    var inputs: std.ArrayList(g.Operand) = .empty;
+    for (row.in, all) |want, op| if (want[0].len == 0) {
+        const value = try known(queue, r, op, 8) orelse return refuse(queue, link, " needs a constant argument");
+        text = try std.mem.replaceOwned(u8, a, text, "#", try std.fmt.allocPrint(a, "{d}", .{@as(u8, @truncate(@as(u128, @bitCast(value))))}));
+    } else {
+        if ((try queue.layout.get(try r.typeOf(op))).size != want[1]) return refuse(queue, link, " with these types");
+        try inputs.append(a, op);
+    };
+    const in = try assembly.tuple(queue, r, inputs.items);
+    const out: maker.Slot = .{ .offset = 0, .size = row.out[1] };
+    var operands: std.ArrayList(maker.Operand) = .empty;
+    var written = false;
+    var given: u32 = 0;
+    for (row.in) |want| if (want[0].len != 0) {
+        const both = std.mem.eql(u8, want[0], row.out[0]);
+        try operands.append(a, .{ .reg = .{ .name = want[0], .explicit = true, .in = try assembly.slot(queue, in.?, given), .written = both, .out = if (both) out else null } });
+        written = written or both;
+        given += 1;
+    };
+    if (!written) try operands.append(a, .{ .reg = .{ .name = row.out[0], .explicit = true, .written = true, .late = true, .out = out } });
+    for (row.changed) |name| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true } });
+    var o: asmr.Output = .{ .a = a, .underscore = assembly.underscored(queue.out.target.?) };
+    const frame = maker.make(&o, queue.out.target.?, .{ .template = &.{.{ .text = text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
+    const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
+    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame }, inputs.items, in, result, depth);
 }
 
 fn refuse(queue: anytype, link: []const u8, why: []const u8) anyerror {

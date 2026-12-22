@@ -745,7 +745,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     defer a.free(dir);
     const path = try std.fs.path.join(a, &.{ dir, "bound" });
     defer a.free(path);
-    try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "bound");
+    try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "bound", null);
     const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
@@ -807,7 +807,7 @@ test "rust.code executables name the sections and functions of the program" {
     // Linux has no segments, and its sections with a name can be written to.
     code.sections[1].deinit(a);
     @constCast(code.sections)[1] = try (ssa.Section{ .name = "", .global = true, .at = 0, .len = 0, .alignment = 1 }).owned(a);
-    const linux = try @import("elf64.zig").emitExecutable(a, .{ .aarch64 = &code }, id);
+    const linux = try @import("elf64.zig").emitExecutable(a, .{ .aarch64 = &code }, id, null);
     defer a.free(linux);
     const elf = std.elf;
     const top = std.mem.bytesToValue(elf.Elf64_Ehdr, linux[0..64]);

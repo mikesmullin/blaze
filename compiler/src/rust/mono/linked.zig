@@ -41,13 +41,26 @@ const apple = std.StaticStringMap(S).initComptime(.{
 const own = std.StaticStringMap(void).initComptime(.{ .{"c"}, .{"m"}, .{"pthread"}, .{"dl"}, .{"util"}, .{"rt"}, .{"System"}, .{"proc"}, .{"info"} });
 
 /// The first import that names a library which is not known here, as one of `kind = "static"`, for which the build
-/// script makes an archive. No image can hold it.
-pub fn unlinked(symbols: anytype) !?Import {
+/// script makes an archive.
+/// `held` names the libraries whose archives the image will hold.
+pub fn unlinked(symbols: anytype, held: []const S) !?Import {
     for (symbols) |symbol| {
         const import = try Import.parse(symbol);
-        if (!import.found()) return import;
+        if (import.found()) continue;
+        var any = std.mem.splitSequence(u8, import.library.?, " or ");
+        while (any.next()) |name| {
+            for (held) |x| {
+                if (std.mem.eql(u8, x, name)) break;
+            } else continue;
+            break;
+        } else return import;
     }
     return null;
+}
+
+/// Whether the system's C library has all of the library `name`.
+pub fn platform(name: S) bool {
+    return own.has(name) or std.mem.eql(u8, name, "gcc_s") or std.mem.eql(u8, name, "unwind");
 }
 
 pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target) !?S {

@@ -80,16 +80,18 @@ pub fn homes(a: A, published: Place, own: ?Place) ![]const S {
 
 /// What runs the macros that `units` call. An answer holds the text of the crate that asked, so it lies where the
 /// outputs of that crate do.
-pub fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, ids: []const ?[32]u8, why: []const S) !*const host.expander.Macros {
+pub fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, ids: []const ?[32]u8, why: []const S, workspace: ?S) !*const host.expander.Macros {
     const shared = try a.create(host.expander.Macros);
     shared.* = try .stored(a, published.store, published.records, ids);
     shared.why = why;
+    shared.workspace = workspace;
     const p = own orelse return shared;
     const mine = try a.alloc(bool, units.len);
     for (units, mine) |unit, *yes| yes.* = !isPublished(published.store, base, unit);
     const macros = try a.create(host.expander.Macros);
     macros.* = try .stored(a, p.store, p.records, ids);
     macros.why = why;
+    macros.workspace = workspace;
     macros.published = published.store;
     shared.own = .{ .macros = macros, .units = mine };
     return shared;
@@ -131,7 +133,7 @@ pub const Replay = struct {
         };
         const found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
         plan.scripts = found.outputs;
-        plan.macros = try expanders(a, self.place(), null, try front.pinned(a), plan.units, found.macros, &.{});
+        plan.macros = try expanders(a, self.place(), null, try front.pinned(a), plan.units, found.macros, &.{}, if (plan.printed) |p| p.dir else null);
         return self.used(a, found);
     }
 

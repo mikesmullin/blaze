@@ -92,7 +92,7 @@ fn declares(context: *const anyopaque, a: A, name: S) !bool {
 pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
     const Held = struct {
         fn library(context: *anyopaque, target: S) !?*const Library {
-            if (!std.mem.eql(u8, target, (graph.Options{}).target)) return error.UnsupportedProbeTarget;
+            if (!std.mem.eql(u8, target, @import("commands.zig").checked.triple())) return error.UnsupportedProbeTarget;
             return @ptrCast(@alignCast(context));
         }
     };

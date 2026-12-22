@@ -741,6 +741,54 @@ c4c26ddf09 vaesdeclast ymm1, ymm2, [r9]
 0f38caca sha1msg2 xmm1, xmm2
 0f38ccca sha256msg1 xmm1, xmm2
 0f38cdca sha256msg2 xmm1, xmm2
+66410f3804c1 pmaddubsw xmm0, xmm9
+66440f380408 pmaddubsw xmm9, [rax]
+c4627104c2 vpmaddubsw xmm8, xmm1, xmm2
+c4c26d0409 vpmaddubsw ymm1, ymm2, [r9]
+66410f380bc1 pmulhrsw xmm0, xmm9
+66440f380b08 pmulhrsw xmm9, [rax]
+c462710bc2 vpmulhrsw xmm8, xmm1, xmm2
+c4c26d0b09 vpmulhrsw ymm1, ymm2, [r9]
+66410fe4c1 pmulhuw xmm0, xmm9
+66440fe408 pmulhuw xmm9, [rax]
+c571e4c2 vpmulhuw xmm8, xmm1, xmm2
+c4c16de409 vpmulhuw ymm1, ymm2, [r9]
+66410fe5c1 pmulhw xmm0, xmm9
+66440fe508 pmulhw xmm9, [rax]
+c571e5c2 vpmulhw xmm8, xmm1, xmm2
+c4c16de509 vpmulhw ymm1, ymm2, [r9]
+66410ff5c1 pmaddwd xmm0, xmm9
+66440ff508 pmaddwd xmm9, [rax]
+c571f5c2 vpmaddwd xmm8, xmm1, xmm2
+c4c16df509 vpmaddwd ymm1, ymm2, [r9]
+66410ff6c1 psadbw xmm0, xmm9
+66440ff608 psadbw xmm9, [rax]
+c571f6c2 vpsadbw xmm8, xmm1, xmm2
+c4c16df609 vpsadbw ymm1, ymm2, [r9]
+66410fe0c1 pavgb xmm0, xmm9
+66440fe008 pavgb xmm9, [rax]
+c571e0c2 vpavgb xmm8, xmm1, xmm2
+c4c16de009 vpavgb ymm1, ymm2, [r9]
+66410fe3c1 pavgw xmm0, xmm9
+66440fe308 pavgw xmm9, [rax]
+c571e3c2 vpavgw xmm8, xmm1, xmm2
+c4c16de309 vpavgw ymm1, ymm2, [r9]
+66410f63c1 packsswb xmm0, xmm9
+66440f6308 packsswb xmm9, [rax]
+c57163c2 vpacksswb xmm8, xmm1, xmm2
+c4c16d6309 vpacksswb ymm1, ymm2, [r9]
+66410f6bc1 packssdw xmm0, xmm9
+66440f6b08 packssdw xmm9, [rax]
+c5716bc2 vpackssdw xmm8, xmm1, xmm2
+c4c16d6b09 vpackssdw ymm1, ymm2, [r9]
+66410f67c1 packuswb xmm0, xmm9
+66440f6708 packuswb xmm9, [rax]
+c57167c2 vpackuswb xmm8, xmm1, xmm2
+c4c16d6709 vpackuswb ymm1, ymm2, [r9]
+66410f382bc1 packusdw xmm0, xmm9
+66440f382b08 packusdw xmm9, [rax]
+c462712bc2 vpackusdw xmm8, xmm1, xmm2
+c4c26d2b09 vpackusdw ymm1, ymm2, [r9]
 0f38cbca sha256rnds2 xmm1, xmm2, xmm0
 410f10c1 movups xmm0, xmm9
 440f1008 movups xmm9, [rax]

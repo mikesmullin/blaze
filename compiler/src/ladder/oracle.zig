@@ -66,7 +66,7 @@ pub fn compare(a: A, io: Io, oracles: Oracles, source: S, worker_argv: []const S
     };
     if (worker_argv.len != 0 and !try agree(oracle, try fixture(a, io, worker_argv), w)) return false;
     const linked = try std.fs.path.join(a, &.{ dir, "linked" });
-    try image.write(a, io, linked, entry, "fixture");
+    try image.write(a, io, linked, entry, "fixture", null);
     return agree(oracle, try fixture(a, io, &.{linked}), w);
 }
 

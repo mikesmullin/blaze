@@ -56,7 +56,12 @@ and 2 when something could not be checked yet, naming each blocker and its place
 stage runner, and the scoring over many crates.
 `blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
 writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
-Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
+Apple silicon, Linux with glibc on arm64 and x86-64, and static programs with musl on x86-64
+(`x86_64-unknown-linux-musl`). Any of them can be built on any machine. The last one needs `libc.a` and `libunwind.a`
+from the `self-contained` directory of Rust's own `rust-std` for that target, of the library's release, in
+`~/.blaze/library/<digest>/self-contained/x86_64-unknown-linux-musl/`. `codegen/static_library.zig` links them,
+after the archives that build scripts made (`project/archives.zig`), such as SQLite's. A program for glibc cannot hold such an
+archive yet. When
 `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run`
 builds one program and runs it confined (`project/confined.zig`): it can read and write its package (a
 single file has none, so only itself), starts nothing else, and has no network. That needs macOS, or

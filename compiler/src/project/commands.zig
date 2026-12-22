@@ -17,6 +17,7 @@ const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
+const archives = @import("archives.zig");
 const executable = @import("../codegen/executable.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
@@ -67,6 +68,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
+    if (scripts) |*s| s.making.target = target.triple();
     if (scripts) |*s| if (target == Target.host) {
         s.making.library = shared;
     };
@@ -276,13 +278,32 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
         return .{ .status = 1, .library = l.library };
     }
+    const libraries = staticLibraries(a, io, target) catch |err| {
+        try w.print("not built: {s} needs {s} from Rust's own rust-std of that target, in {s}: {t}\n", .{ target.triple(), try std.mem.join(a, " and ", target.libraries()), try staticDirectory(a, target), err });
+        return .{ .status = 2, .library = l.library };
+    };
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
     var status: u8 = 0;
     var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
         const name = l.package.plan.units[i].target.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
+        const made_here: []const archives.Archive = switch (try archives.find(a, io, &l.package.plan, i)) {
+            .archives => |list| list,
+            .refused => |why| {
+                try w.print("not built: `{s}`: {s}\n", .{ name, why });
+                status = 2;
+                continue;
+            },
+        };
+        if (made_here.len != 0 and libraries == null) {
+            try w.print("not built: `{s}` needs {s}, which only a static program can hold yet: build it for {s}\n", .{ name, made_here[0].path, Target.x86_64_linux_musl.triple() });
+            status = 2;
+            continue;
+        }
+        const held = try a.alloc(S, made_here.len);
+        for (held, made_here) |*to, x| to.* = x.name;
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, held, workers, w, &stopped) orelse {
             status = 2;
             continue;
         };
@@ -296,11 +317,40 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
             break :blk try std.fs.path.join(a, &.{ dir, name });
         };
-        try p.image.write(a, io, out, p.product.entry, name);
+        var inside: ?executable.Libraries = null;
+        if (libraries) |x| {
+            const contents = try a.alloc(S, held.len + x.files.len);
+            for (contents[0..held.len], made_here) |*to, from| to.* = from.bytes;
+            @memcpy(contents[held.len..], x.files);
+            inside = .{ .files = contents };
+        }
+        p.image.write(a, io, out, p.product.entry, name, if (inside) |*x| x else null) catch |err| switch (err) {
+            error.UndefinedSymbol, error.DuplicateSymbol => {
+                try w.print("not built: `{s}`: {s} `{s}` in the static libraries for {s}\n", .{ name, if (err == error.UndefinedSymbol) "nothing defines" else "two members define", inside.?.about, target.triple() });
+                status = 2;
+                continue;
+            },
+            else => return err,
+        };
         times.write += now() - start;
         try made.append(a, out);
     }
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+/// Beside the library's source, as they belong to the same release.
+fn staticDirectory(a: A, target: Target) !S {
+    return std.fs.path.join(a, &.{ std.fs.path.dirname(try session.pinned(a)).?, "self-contained", target.triple() });
+}
+
+/// Null for a target whose programs take them from the system that they run on.
+fn staticLibraries(a: A, io: Io, target: Target) !?executable.Libraries {
+    const wanted = target.libraries();
+    if (wanted.len == 0) return null;
+    const dir = try staticDirectory(a, target);
+    const contents = try a.alloc(S, wanted.len);
+    for (contents, wanted) |*to, name| to.* = try Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, name }), a, .limited(1 << 30));
+    return .{ .files = contents };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -311,8 +361,8 @@ pub fn userHome() !S {
 pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
-/// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+/// `held` names the static libraries that the image will hold. The commands and the ladder's run rung both end here.
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, held: []const S, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -324,7 +374,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
-    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+    if (try mono.unlinked(product.module.extern_syms.items, held)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
@@ -613,7 +663,8 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
+    // The others hold a C library, which is not a part of this repository.
+    for ([_]Target{ .aarch64_macos, .aarch64_linux, .x86_64_linux }, [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
         const file = try std.fs.path.join(a, &.{ root, @tagName(target) });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{t}: {s}", .{ target, out.written() });
@@ -669,16 +720,25 @@ test "rust.check a program that uses std runs" {
     defer lease.release();
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = host.triple() }, null, lease.pool);
-    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
-    const file = try std.fs.path.join(a, &.{ dir, "hello" });
-    const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
-    try t.expectEqual(0, made.status);
-    @import("../rust/flow/drops/audit.zig").allow(.states);
-    const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
-    try t.expectEqualStrings("", got.stderr);
-    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
-    try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
+    for (std.enums.values(Target)) |target| {
+        // The one that holds the C library runs wherever its kernel does.
+        const static = host == .x86_64_linux and target == .x86_64_linux_musl;
+        if (target != host and !static) continue;
+        if (static) if (staticLibraries(a, t.io, target)) |_| {} else |err| {
+            std.debug.print("not tested: {s}: no static libraries: {t}\n", .{ target.triple(), err });
+            continue;
+        };
+        var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = target.triple() }, null, lease.pool);
+        _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+        const file = try std.fs.path.join(a, &.{ dir, @tagName(target) });
+        const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = target }, lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        @import("../rust/flow/drops/audit.zig").allow(.states);
+        const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
+        try t.expectEqualStrings("", got.stderr);
+        try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+        try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
+    }
 }
 
 test "rust.session a program that needs a system library that is not here is refused by its name" {
@@ -726,7 +786,7 @@ test "rust.session a program that needs a system library that is not here is ref
     }
     var out = Io.Writer.Allocating.init(a);
     // It stops before the machine code, which `run` and scripts need as well.
-    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null));
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, &.{}, null, &out.writer, null));
     try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));

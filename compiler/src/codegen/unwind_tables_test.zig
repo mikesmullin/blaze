@@ -293,6 +293,6 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
         const returns = call + 5;
         try t.expect(try lookup(c.asBytes(), found.lsda.?, returns - 1) == .cleanup);
         try t.expectEqual(Answer.pass, try lookup(c.asBytes(), found.lsda.?, returns));
-        _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
+        _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0, null);
     }
 }
